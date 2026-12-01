@@ -59,6 +59,55 @@ test('catalog import normalizes ids, adds co-teachers and keeps same-name course
   }
 });
 
+test('catalog import pairs the spring teacher columns by position', () => {
+  const store = new ReviewStore({ filename: ':memory:' });
+  try {
+    const report = store.importCatalog([
+      row({ 教学班ID: 'SPRING-1', 上课教师工号: '001002.0；T-2;0003',
+        上课教师姓名: '李四 ; 王五； 赵六', 教师职称: '讲师; ;副教授' }),
+      row({ 教学班ID: 'SPRING-2', 上课教师工号: 'T-2;T-5', 上课教师姓名: '王五;周七', 教师职称: '--' })
+    ], '2026-2027-2');
+    assert.equal(report.teachers, 4);
+    assert.equal(report.leadUnits, 2);
+    assert.equal(report.coUnits, 2);
+    assert.deepEqual(report.unresolvedCoTeachers, []);
+    assert.deepEqual(store.db.prepare('SELECT id, title FROM teachers ORDER BY id').all().map(({ id, title }) => [id, title]),
+      [['0003', '副教授'], ['001002', '讲师'], ['T-2', ''], ['T-5', '']]);
+    const [one, two] = store.lookup([{ teachingClassId: 'SPRING-1' }, { teachingClassId: 'SPRING-2' }]);
+    assert.deepEqual(one.units.map((unit) => unit.teacher.name).sort(), ['李四', '王五', '赵六']);
+    assert.deepEqual(two.units.map((unit) => unit.teacher.name).sort(), ['周七', '王五']);
+  } finally {
+    store.close();
+  }
+});
+
+test('catalog import reports missing and misaligned teachers without making placeholder entries', () => {
+  const store = new ReviewStore({ filename: ':memory:' });
+  try {
+    const report = store.importCatalog([
+      row({ 教师职称: '---' }),
+      row({ 课程号: 'MISSING', 教学班ID: 'EMPTY', 上课教师工号: '--', 上课教师姓名: '－－－', 教师职称: '--' }),
+      row({ 课程号: 'INCOMPLETE', 教学班ID: 'PARTIAL', 上课教师工号: '1002;--', 上课教师姓名: '李四;—' }),
+      row({ 课程号: 'MISMATCH', 教学班ID: 'MISALIGNED', 上课教师工号: '1002;1003', 上课教师姓名: '李四' })
+    ], '2026-2027-2');
+    assert.equal(report.skipped, 3);
+    assert.deepEqual(report.skippedRows, [
+      { row: 2, sectionId: 'EMPTY', courseId: 'MISSING', reason: 'missing_teacher' },
+      { row: 3, sectionId: 'PARTIAL', courseId: 'INCOMPLETE', reason: 'missing_teacher' },
+      { row: 4, sectionId: 'MISALIGNED', courseId: 'MISMATCH', reason: 'teacher_list_mismatch' }
+    ]);
+    assert.equal(report.courses, 1);
+    assert.equal(report.teachers, 1);
+    assert.equal(report.sections, 1);
+    assert.equal(store.course('MISSING'), null);
+    assert.equal(store.lookup([{ teachingClassId: 'EMPTY' }])[0].status, 'none');
+    assert.equal(store.lookup([{ teachingClassId: 'S1' }])[0].unit.teacher.title, '');
+    assert.deepEqual(store.catalogImports()[0].report, report);
+  } finally {
+    store.close();
+  }
+});
+
 test('lookup prefers teaching class ids and falls back to names', () => {
   const store = new ReviewStore({ filename: ':memory:' });
   try {

@@ -29,7 +29,7 @@ const FEEDBACK_WINDOW_MS = 10 * 60 * 1000;
 
 function normalizeNumberText(value) {
   const text = String(value ?? '').normalize('NFKC').trim();
-  // Excel stores some course codes, staff numbers and credits as floats.
+  // Excel stores some credits as floats.
   const match = /^(\d+)\.0+$/.exec(text);
   if (match) return match[1];
   if (/^\d+\.\d+$/.test(text)) return String(Number(text));
@@ -42,7 +42,12 @@ function cleanText(value) {
 
 function meaningful(value) {
   const text = cleanText(value);
-  return text && text !== '无' && text !== '--' ? text : '';
+  return text === '无' || /^[-–—]+$/.test(text) ? '' : text;
+}
+
+function catalogId(value) {
+  // Remove Excel's integer suffix without dropping leading zeroes or coercing text IDs.
+  return meaningful(value).replace(/^(\d+)\.0+$/, '$1');
 }
 
 function teacherNames(value) {
@@ -84,36 +89,61 @@ function normalizeCatalogRows(rows) {
   const sections = new Map();
   const units = new Map();
   const coTeachers = [];
-  let skipped = 0;
-  for (const row of rows) {
-    const courseId = normalizeNumberText(row['课程号']);
-    const teacherId = normalizeNumberText(row['上课教师工号']);
-    const teacherName = cleanText(row['上课教师姓名']);
-    const courseName = cleanText(row['课程名称']);
-    if (!courseId || !courseName || !teacherId || !teacherName) {
-      skipped += 1;
+  const skippedRows = [];
+  const addUnit = (courseId, teacherId, role) => {
+    const key = `${courseId}\u0000${teacherId}`;
+    if (!units.has(key) || role === 'lead') units.set(key, { courseId, teacherId, role });
+  };
+  for (const [index, row] of rows.entries()) {
+    const courseId = catalogId(row['课程号']);
+    const courseName = meaningful(row['课程名称']);
+    const sectionId = meaningful(row['教学班ID']);
+    // Spring exports contain parallel semicolon-separated columns. Keep empty slots for validation.
+    const ids = cleanText(row['上课教师工号']).split(';').map(catalogId);
+    const names = cleanText(row['上课教师姓名']).split(';').map(meaningful);
+    let reason;
+    if (!courseId || !courseName) reason = 'missing_course';
+    else if (ids.length !== names.length) reason = 'teacher_list_mismatch';
+    else if (ids.some((id) => !id) || names.some((name) => !name)) reason = 'missing_teacher';
+    if (reason) {
+      skippedRows.push({ row: index + 1, sectionId, courseId, reason });
       continue;
     }
-    const college = cleanText(row['开课学院']);
-    const [title, ...extra] = cleanText(row['教师职称']).split(/[;；]/);
+
+    const college = meaningful(row['开课学院']);
+    const credits = normalizeNumberText(meaningful(row['课程学分']));
+    const titles = cleanText(row['教师职称']).split(';');
     const course = courses.get(courseId) ?? {
-      id: courseId, name: courseName, college, credits: normalizeNumberText(row['课程学分']),
-      natures: new Set(), category: ''
+      id: courseId, name: courseName, college, credits, natures: new Set(), category: ''
     };
+    course.college ||= college;
+    course.credits ||= credits;
     for (const nature of cleanText(row['课程性质']).split(/[,，]/)) {
-      if (meaningful(nature)) course.natures.add(meaningful(nature));
+      const value = meaningful(nature);
+      if (value) course.natures.add(value);
     }
     course.category ||= meaningful(row['课程类别']);
     courses.set(courseId, course);
-    if (!teachers.has(teacherId)) {
-      teachers.set(teacherId, { id: teacherId, name: teacherName, college, title: meaningful(title) });
+    for (const [position, id] of ids.entries()) {
+      const name = names[position];
+      // A missing or ambiguous title does not invalidate a known teacher.
+      const title = ids.length === 1 || titles.length === ids.length ? meaningful(titles[position]) : '';
+      const teacher = teachers.get(id) ?? { id, name, college, title };
+      if (teacher.name !== name) throw new Error(`同一工号对应不同教师姓名：${id}`);
+      teacher.college ||= college;
+      teacher.title ||= title;
+      teachers.set(id, teacher);
+      addUnit(courseId, id, position === 0 ? 'lead' : 'co');
     }
-    units.set(`${courseId}\u0000${teacherId}`, { courseId, teacherId, role: 'lead' });
-    // The title column carries a second teacher's staff number on combined classes.
-    const co = extra.map(normalizeNumberText).filter((item) => /^\d+$/.test(item) && item !== teacherId);
+    // Legacy combined-class rows carry secondary staff IDs in the single teacher's title column.
+    const co = ids.length === 1
+      ? titles.slice(1).map(catalogId).filter((id) => /^\d+$/.test(id) && id !== ids[0])
+      : [];
     for (const id of co) coTeachers.push({ courseId, teacherId: id });
-    const sectionId = cleanText(row['教学班ID']);
-    if (sectionId) sections.set(sectionId, { id: sectionId, courseId, teacherIds: [teacherId, ...co] });
+    if (sectionId) {
+      if (sections.has(sectionId)) throw new Error(`教学班 ID 重复：${sectionId}`);
+      sections.set(sectionId, { id: sectionId, courseId, teacherIds: [...new Set([...ids, ...co])] });
+    }
   }
   const unresolved = new Set();
   for (const { courseId, teacherId } of coTeachers) {
@@ -121,8 +151,7 @@ function normalizeCatalogRows(rows) {
       unresolved.add(teacherId);
       continue;
     }
-    const key = `${courseId}\u0000${teacherId}`;
-    if (!units.has(key)) units.set(key, { courseId, teacherId, role: 'co' });
+    addUnit(courseId, teacherId, 'co');
   }
   for (const section of sections.values()) {
     section.teacherIds = section.teacherIds.filter((id) => teachers.has(id));
@@ -132,7 +161,7 @@ function normalizeCatalogRows(rows) {
     teachers: [...teachers.values()],
     units: [...units.values()],
     sections: [...sections.values()],
-    skipped,
+    skippedRows,
     unresolvedCoTeachers: [...unresolved].sort()
   };
 }
@@ -258,7 +287,8 @@ class ReviewStore {
     if (!label || label.length > 32) throw new Error('学期标识无效。');
     const catalog = normalizeCatalogRows(rows);
     const report = {
-      term: label, rows: rows.length, skipped: catalog.skipped, courses: catalog.courses.length,
+      term: label, rows: rows.length, skipped: catalog.skippedRows.length, skippedRows: catalog.skippedRows,
+      courses: catalog.courses.length,
       teachers: catalog.teachers.length, sections: catalog.sections.length,
       leadUnits: catalog.units.filter((unit) => unit.role === 'lead').length,
       coUnits: catalog.units.filter((unit) => unit.role === 'co').length,
