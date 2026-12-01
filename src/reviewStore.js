@@ -194,7 +194,7 @@ function unitSummary(row) {
 }
 
 class ReviewStore {
-  constructor({ filename }) {
+  constructor({ filename, pruneRetiredAnswers = true }) {
     if (filename !== ':memory:') mkdirSync(path.dirname(filename), { recursive: true });
     this.db = new DatabaseSync(filename, { timeout: 5000 });
     if (filename !== ':memory:') chmodSync(filename, 0o600);
@@ -260,7 +260,7 @@ class ReviewStore {
     `);
     // Idempotent data cleanup: retired choices must not count as respondents.
     // No schema changes, relabeling or changes to reviews/unit summaries.
-    this.transaction(() => {
+    if (pruneRetiredAnswers) this.transaction(() => {
       const remove = this.db.prepare('DELETE FROM review_answers WHERE question = ? AND option = ?');
       for (const [question, options] of Object.entries(RETIRED_QUESTION_OPTIONS)) {
         for (const option of options) remove.run(question, option);
@@ -294,26 +294,40 @@ class ReviewStore {
       coUnits: catalog.units.filter((unit) => unit.role === 'co').length,
       unresolvedCoTeachers: catalog.unresolvedCoTeachers
     };
+    if (!catalog.units.length) return report;
     this.transaction(() => {
       const course = this.db.prepare(`INSERT INTO courses(id, name, college, credits, natures, category, last_term)
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name,
-        college = excluded.college, credits = excluded.credits, natures = excluded.natures,
-        category = excluded.category, last_term = excluded.last_term`);
+        college = COALESCE(NULLIF(excluded.college, ''), courses.college),
+        credits = COALESCE(NULLIF(excluded.credits, ''), courses.credits),
+        natures = COALESCE(NULLIF(excluded.natures, '[]'), courses.natures),
+        category = COALESCE(NULLIF(excluded.category, ''), courses.category), last_term = excluded.last_term
+        WHERE excluded.last_term >= courses.last_term`);
       for (const item of catalog.courses) {
         course.run(item.id, item.name, item.college, item.credits, JSON.stringify(item.natures), item.category, label);
       }
+      // The offering college is not necessarily the teacher's home college.
       const teacher = this.db.prepare(`INSERT INTO teachers(id, public_id, name, college, title)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name,
-        college = excluded.college, title = excluded.title`);
-      for (const item of catalog.teachers) teacher.run(item.id, publicId('t_'), item.name, item.college, item.title);
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        college = COALESCE(NULLIF(teachers.college, ''), excluded.college),
+        title = COALESCE(NULLIF(excluded.title, ''), teachers.title)
+        WHERE teachers.name = excluded.name`);
+      for (const item of catalog.teachers) {
+        const { changes } = teacher.run(item.id, publicId('t_'), item.name, item.college, item.title);
+        if (!changes) throw new Error(`工号与已入库教师的姓名不一致：${item.id}`);
+      }
       const unit = this.db.prepare(`INSERT INTO units(id, course_id, teacher_id, role, last_term)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT(course_id, teacher_id) DO UPDATE SET last_term = excluded.last_term,
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(course_id, teacher_id) DO UPDATE SET
+        last_term = MAX(units.last_term, excluded.last_term),
         role = CASE WHEN units.role = 'lead' OR excluded.role = 'lead' THEN 'lead' ELSE 'co' END`);
       for (const item of catalog.units) unit.run(publicId('u_'), item.courseId, item.teacherId, item.role, label);
       const section = this.db.prepare(`INSERT INTO sections(id, course_id, teacher_ids, term) VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET course_id = excluded.course_id, teacher_ids = excluded.teacher_ids,
-        term = excluded.term`);
-      for (const item of catalog.sections) section.run(item.id, item.courseId, JSON.stringify(item.teacherIds), label);
+        ON CONFLICT(id) DO UPDATE SET teacher_ids = excluded.teacher_ids
+        WHERE sections.term = excluded.term AND sections.course_id = excluded.course_id`);
+      for (const item of catalog.sections) {
+        const { changes } = section.run(item.id, item.courseId, JSON.stringify(item.teacherIds), label);
+        if (!changes) throw new Error(`教学班 ID 已用于其他学期或课程：${item.id}`);
+      }
       this.db.prepare(`INSERT INTO catalog_imports(term, imported_at, report) VALUES (?, ?, ?)
         ON CONFLICT(term) DO UPDATE SET imported_at = excluded.imported_at, report = excluded.report`)
         .run(label, now.toISOString(), JSON.stringify(report));

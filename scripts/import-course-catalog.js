@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { ReviewStore } from '../src/reviewStore.js';
 import { dataDir } from '../src/store.js';
 
+// Preview by setting DATA_DIR to a restored copy. Redirect stdout to retain the JSON report;
+// skippedRows[].row is the one-based position in the converted JSON array.
 const [file, term] = process.argv.slice(2);
 const academicYear = /^(\d{4})-(\d{4})-[1-3]$/.exec(term ?? '');
 if (!file || !academicYear || Number(academicYear[2]) !== Number(academicYear[1]) + 1) {
@@ -19,10 +21,11 @@ if (!Array.isArray(rows) || !rows.length || !rows.every((row) => row && typeof r
   process.exit(1);
 }
 
-const store = new ReviewStore({ filename: dataDir + '/reviews.sqlite' });
+const store = new ReviewStore({ filename: dataDir + '/reviews.sqlite', pruneRetiredAnswers: false });
 try {
   const report = store.importCatalog(rows, term);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  if (!report.leadUnits) process.exitCode = 1;
 } finally {
   store.close();
 }

@@ -50,7 +50,7 @@ test('catalog import normalizes ids, adds co-teachers and keeps same-name course
 
     const before = unitOf(store, '0083A001', '张三');
     store.saveReview('a', before.id, { overall: 5 });
-    store.importCatalog(rows, '2027-2028-1');
+    store.importCatalog(rows.map((item) => ({ ...item, 教学班ID: `NEXT-${item.教学班ID}` })), '2027-2028-1');
     const after = unitOf(store, '0083A001', '张三');
     assert.equal(after.id, before.id);
     assert.equal(after.reviewCount, 1);
@@ -103,6 +103,63 @@ test('catalog import reports missing and misaligned teachers without making plac
     assert.equal(store.lookup([{ teachingClassId: 'EMPTY' }])[0].status, 'none');
     assert.equal(store.lookup([{ teachingClassId: 'S1' }])[0].unit.teacher.title, '');
     assert.deepEqual(store.catalogImports()[0].report, report);
+  } finally {
+    store.close();
+  }
+});
+
+test('spring merges with fall by staff and course IDs, preserving reviews, answers and sections', () => {
+  const store = new ReviewStore({ filename: ':memory:' });
+  try {
+    const fall = [row({ 课程类别: '高数类别' })];
+    store.importCatalog(fall, '2026-2027-1');
+    const before = unitOf(store, '0083A001', '张三');
+    store.saveReview('fall-account', before.id, { overall: 4, answers: { workload: 'regular' } });
+    const review = store.myReview('fall-account', before.id);
+    const spring = [row({ 教学班ID: 'SPRING-S1', 开课学院: '--', 课程学分: '', 课程性质: '---', 课程类别: '',
+      上课教师工号: '1001;T-3', 上课教师姓名: '张三;张三', 教师职称: '--;讲师' }),
+    row({ 课程号: 'C2', 教学班ID: 'SPRING-S2', 开课学院: '另一开课学院', 教师职称: '--' })];
+    store.importCatalog(spring, '2026-2027-2');
+    const fallSection = store.lookup([{ teachingClassId: 'S1' }])[0].unit;
+    assert.equal(fallSection.id, before.id);
+    assert.equal(fallSection.teacher.id, before.teacher.id);
+    assert.equal(fallSection.teacher.title, '教授');
+    assert.equal(fallSection.teacher.college, '理学院');
+    assert.deepEqual(store.myReview('fall-account', before.id), review);
+    const course = store.course('0083A001');
+    assert.equal(course.credits, '4');
+    assert.equal(course.college, '理学院');
+    assert.equal(course.category, '高数类别');
+    assert.deepEqual(course.natures, ['公共基础课']);
+    assert.equal(course.lastTerm, '2026-2027-2');
+
+    const springUnits = store.lookup([{ teachingClassId: 'SPRING-S1' }])[0].units;
+    assert.equal(springUnits.length, 2);
+    assert.notEqual(springUnits[0].teacher.id, springUnits[1].teacher.id);
+    const snapshot = () => ['courses', 'teachers', 'units', 'sections', 'reviews', 'review_answers']
+      .map((table) => store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const imported = snapshot();
+    store.importCatalog(spring, '2026-2027-2');
+    store.importCatalog(fall, '2026-2027-1');
+    assert.deepEqual(snapshot(), imported);
+    assert.equal(store.catalogImports().length, 2);
+  } finally {
+    store.close();
+  }
+});
+
+test('catalog import rolls back if a staff ID or a teaching class conflicts', () => {
+  const store = new ReviewStore({ filename: ':memory:' });
+  try {
+    store.importCatalog([row({})], '2026-2027-1');
+    const newCourse = row({ 课程号: 'NEW', 课程名称: '新课', 教学班ID: 'SPRING-S1', 上课教师工号: 'T2', 上课教师姓名: '李四' });
+    assert.throws(() => store.importCatalog([newCourse, row({ 教学班ID: 'SPRING-S2', 上课教师姓名: '不同姓名' })],
+      '2026-2027-2'), /工号.*姓名不一致/);
+    assert.throws(() => store.importCatalog([newCourse, row({})], '2026-2027-2'), /教学班 ID 已用于其他学期或课程/);
+    assert.equal(store.course('NEW'), null);
+    assert.deepEqual(store.catalogImports().map(({ term }) => term), ['2026-2027-1']);
+    assert.equal(store.lookup([{ teachingClassId: 'S1' }])[0].unit.teacher.name, '张三');
+    assert.equal(store.lookup([{ teachingClassId: 'SPRING-S1' }])[0].status, 'none');
   } finally {
     store.close();
   }
