@@ -1,19 +1,30 @@
 import { readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
+import { extractReferencedImages, imageFilenamePattern } from './publishedContent.js';
+
 const graceMs = 7 * 24 * 60 * 60 * 1000;
 const intervalMs = 24 * 60 * 60 * 1000;
-const filenamePattern = /^[0-9a-f-]{36}\.(?:png|jpg|webp)$/;
-const referencePattern = /\/api\/v1\/tips\/images\/([0-9a-f-]{36}\.(?:png|jpg|webp))/g;
 
-async function cleanupUnusedTipImages({ directory, tips, now = Date.now() }) {
+async function cleanupUnusedTipImages({
+  directory,
+  tips = [],
+  announcements = [],
+  releases = [],
+  now = Date.now(),
+}) {
   const referenced = new Set();
-  for (const tip of tips) {
-    if (tip.deletedAt) continue;
-    for (const match of String(tip.content ?? '').matchAll(referencePattern)) {
-      referenced.add(match[1]);
+  const collect = (items, field) => {
+    for (const item of items ?? []) {
+      if (!item || item.deletedAt) continue;
+      for (const name of extractReferencedImages(item[field])) {
+        referenced.add(name);
+      }
     }
-  }
+  };
+  collect(tips, 'content');
+  collect(announcements, 'content');
+  collect(releases, 'changelog');
 
   let entries;
   try {
@@ -25,7 +36,7 @@ async function cleanupUnusedTipImages({ directory, tips, now = Date.now() }) {
 
   let removed = 0;
   for (const entry of entries) {
-    if (!entry.isFile() || !filenamePattern.test(entry.name) ||
+    if (!entry.isFile() || !imageFilenamePattern.test(entry.name) ||
         referenced.has(entry.name)) continue;
     const filename = path.join(directory, entry.name);
     try {
@@ -40,16 +51,19 @@ async function cleanupUnusedTipImages({ directory, tips, now = Date.now() }) {
   return removed;
 }
 
-function startTipImageCleanup({ directory, loadTips }) {
+function startTipImageCleanup({ directory, loadTips, loadState }) {
   async function run() {
     try {
+      const source = loadState ? await loadState() : { tips: await loadTips() };
       const removed = await cleanupUnusedTipImages({
         directory,
-        tips: await loadTips(),
+        tips: source?.tips ?? [],
+        announcements: source?.announcements ?? [],
+        releases: source?.releases ?? [],
       });
-      if (removed > 0) console.log(`[tip-images] removed ${removed} unused images`);
+      if (removed > 0) console.log(`[content-images] removed ${removed} unused images`);
     } catch (error) {
-      console.error('[tip-images] cleanup failed', error);
+      console.error('[content-images] cleanup failed', error);
     }
   }
   void run();

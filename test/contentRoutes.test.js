@@ -43,10 +43,10 @@ test('public announcements and tips, ordering, deletion, markdown and image boun
     const page = await get('/admin/announcements', session);
     const csrf = /name="_csrf" value="([^"]+)"/.exec(await page.text())[1];
     assert.equal((await post('/admin/announcements', session, {
-      title: '第一条', content: '旧公告', active: 'on', _csrf: csrf
+      title: '第一条', content: '旧公告', level: 'normal', active: 'on', _csrf: csrf
     })).status, 302);
     assert.equal((await post('/admin/announcements', session, {
-      title: '第二条', content: '新公告', active: 'on', _csrf: csrf
+      title: '第二条', content: '新公告', level: 'important', legacyPromptEnabled: 'true', active: 'on', _csrf: csrf
     })).status, 302);
     let state = await readState();
     const [second, first] = state.announcements;
@@ -68,8 +68,12 @@ test('public announcements and tips, ordering, deletion, markdown and image boun
     })).status, 302);
     data = (await (await get('/api/v1/announcements')).json()).data;
     assert.deepEqual(data.map((item) => item.title), ['第一条已改']);
+    // Withdrawing second must NOT resurrect first into legacy latestAnnouncement!
+    assert.equal((await (await get('/api/v1/announcements/latest')).json()).data, null);
+    assert.equal((await (await get('/api/v1/bootstrap')).json()).data.latestAnnouncement, null);
+
     const managementHtml = await (await get('/admin/announcements', session)).text();
-    const publicHeading = managementHtml.indexOf('<h2>公开</h2>');
+    const publicHeading = managementHtml.indexOf('<h2>公开区</h2>');
     const pendingHeading = managementHtml.indexOf('<h2>待选择</h2>');
     assert.ok(publicHeading >= 0 && pendingHeading > publicHeading);
     assert.ok(managementHtml.indexOf('第一条已改', publicHeading) < pendingHeading);

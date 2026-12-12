@@ -20,10 +20,51 @@ import { EngagementStore } from './engagementStore.js';
 import { ReviewStore } from './reviewStore.js';
 import { startTipImageCleanup } from './tipImageCleanup.js';
 import {
-  imageType, latestAnnouncement, moveItem, nextSortOrder, ordered,
-  publicItems, renderTipMarkdown, validateTipMarkdown
+  ANDROID_RELEASE_STATUSES,
+  ANNOUNCEMENT_LEVELS,
+  IOS_PROMPT_MODES,
+  IOS_RELEASE_STATUSES,
+  PLATFORMS,
+  announcementLifecycleState,
+  buildNoticesBootstrap,
+  buildUpdateBootstrap,
+  imageType,
+  isImagePubliclyReferenced,
+  isReminderActive,
+  latestAnnouncement,
+  latestPublishedAndroidRelease,
+  latestPublishedIosRelease,
+  legacyPublicAnnouncement,
+  moveItem,
+  nextSortOrder,
+  normalizeBuildParam,
+  normalizePlatformParam,
+  ordered,
+  parseBeijingDateTime,
+  publicAnnouncementSummary,
+  publicAnnouncements,
+  publicItems,
+  publicReleases,
+  renderRichMarkdown,
+  renderTipMarkdown,
+  stripMarkdown,
+  validateHttpsUrl,
+  validateRichMarkdown,
+  validateSha256,
+  validateTipMarkdown,
 } from './publishedContent.js';
-import { dataDir, hashToken, makeId, mutateState, nowIso, readState } from './store.js';
+import {
+  dataDir,
+  hashToken,
+  makeId,
+  mutateState,
+  normalizeAnnouncement,
+  normalizeRelease,
+  nowIso,
+  readState,
+  syncLegacyMeta,
+  toOptionalPositiveInt,
+} from './store.js';
 import {
   initializeWebVpnMonitor,
   publicWebVpnStatus
@@ -35,12 +76,19 @@ import {
   renderDashboard,
   renderFeedbackDetail,
   renderFeedbackListPage,
-  renderVersionPage,
   renderLoginPage,
   renderStudentListPage,
   renderStudentRevealPage
 } from './views.js';
-import { renderContentListPage } from './contentViews.js';
+import {
+  renderAnnouncementEditorPage,
+  renderAnnouncementsListPage,
+  renderContentListPage
+} from './contentViews.js';
+import {
+  renderReleaseEditorPage,
+  renderReleasesDashboardPage
+} from './releaseViews.js';
 import { renderRateFeedbackDetail, renderRateFeedbackListPage, renderRateReviewsPage } from './rateViews.js';
 
 if (process.env.NODE_ENV === 'production') {
@@ -78,6 +126,8 @@ const shareStore = new ShareStore({
 const reviewStore = new ReviewStore({ filename: `${dataDir}/reviews.sqlite` });
 const tipImageDir = path.join(dataDir, 'tip-images');
 const tipEditorScript = fileURLToPath(new URL('./adminTipEditor.js', import.meta.url));
+const adminCssFile = fileURLToPath(new URL('./adminAssets/admin.css', import.meta.url));
+const adminJsFile = fileURLToPath(new URL('./adminAssets/admin.js', import.meta.url));
 const tipImageUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 2, parts: 3 }
@@ -237,9 +287,14 @@ function jsonEtag(value) {
   return `"${crypto.createHash('sha1').update(JSON.stringify(value)).digest('hex')}"`;
 }
 
-function sendCachedJson(req, res, payload, maxAgeSeconds = 60) {
-  const etag = jsonEtag(payload);
-  res.setHeader('Cache-Control', `public, max-age=${maxAgeSeconds}`);
+function sendCachedJson(req, res, payload, maxAgeSeconds = 60, etagSource = payload) {
+  const etag = jsonEtag(etagSource);
+  res.setHeader(
+    'Cache-Control',
+    maxAgeSeconds > 0
+      ? `public, max-age=${maxAgeSeconds}`
+      : 'public, max-age=0, must-revalidate'
+  );
   res.setHeader('ETag', etag);
 
   if (req.headers['if-none-match'] === etag) {
@@ -264,23 +319,12 @@ function validateLength(value, max, label) {
   }
 }
 
-function selectLatestAnnouncement(announcements) {
-  return latestAnnouncement(announcements);
+function selectLatestAnnouncement(announcements, options = {}) {
+  return latestAnnouncement(announcements, options);
 }
 
 function publicAnnouncement(item) {
-  if (!item) {
-    return null;
-  }
-
-  return {
-    id: item.id,
-    title: item.title,
-    content: item.content,
-    active: item.active !== false,
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt
-  };
+  return legacyPublicAnnouncement(item);
 }
 
 function publicFeedback(item) {
@@ -341,7 +385,7 @@ function adminRedirectWithMessage(res, path, message) {
 }
 
 function contentRouteError(error, res, next) {
-  if (error instanceof Error && /^(标题|正文|提示正文|图片)/.test(error.message)) {
+  if (error instanceof Error && /^(标题|正文|提示正文|图片|链接|时间|定时|提醒|列表|版本号|Build|SHA-256|APK|备用|App Store|更新|最低兼容)/.test(error.message)) {
     res.status(400).type('text').send(error.message);
   } else {
     next(error);
@@ -521,7 +565,7 @@ app.post('/api/v1/shares/resolve', shareResolveRateLimit, shareResolveGlobalRate
 app.get('/api/v1/version', async (req, res, next) => {
   try {
     const state = await readState();
-    sendCachedJson(req, res, publicVersionPayload(state), 120);
+    sendCachedJson(req, res, publicVersionPayload(state), 0);
   } catch (error) {
     next(error);
   }
@@ -530,7 +574,9 @@ app.get('/api/v1/version', async (req, res, next) => {
 app.get('/api/v1/announcements/latest', async (req, res, next) => {
   try {
     const state = await readState();
-    const latest = selectLatestAnnouncement(state.announcements);
+    const platform = normalizePlatformParam(req.query.platform);
+    const build = normalizeBuildParam(req.query.build);
+    const latest = selectLatestAnnouncement(state.announcements, { platform, build });
     sendCachedJson(
       req,
       res,
@@ -538,7 +584,7 @@ app.get('/api/v1/announcements/latest', async (req, res, next) => {
         success: true,
         data: publicAnnouncement(latest)
       },
-      300
+      0
     );
   } catch (error) {
     next(error);
@@ -548,9 +594,24 @@ app.get('/api/v1/announcements/latest', async (req, res, next) => {
 app.get('/api/v1/announcements', async (req, res, next) => {
   try {
     const state = await readState();
+    const platform = normalizePlatformParam(req.query.platform);
+    const build = normalizeBuildParam(req.query.build);
+    const now = Date.now();
     sendCachedJson(req, res, {
       success: true,
-      data: publicItems(state.announcements).map(publicAnnouncement)
+      data: publicAnnouncements(state.announcements, { platform, build, now })
+        .map((item) => publicAnnouncementSummary(item, now))
+    }, 0);
+  } catch (error) { next(error); }
+});
+
+app.get('/api/v1/releases', async (req, res, next) => {
+  try {
+    const state = await readState();
+    const platform = normalizePlatformParam(req.query.platform);
+    sendCachedJson(req, res, {
+      success: true,
+      data: publicReleases(state.releases, state.updatePolicy, { platform })
     }, 0);
   } catch (error) { next(error); }
 });
@@ -579,23 +640,24 @@ function sendTipImage(req, res, { publicImage }) {
   });
 }
 
-app.get('/api/v1/tips/images/:filename', async (req, res, next) => {
+async function handlePublicImage(req, res, next) {
   try {
     const filename = String(req.params.filename ?? '');
     if (!/^[0-9a-f-]{36}\.(png|jpg|webp)$/.test(filename)) {
       res.status(404).end();
       return;
     }
-    const pathInMarkdown = `/api/v1/tips/images/${filename}`;
     const state = await readState();
-    if (!state.tips.some((item) => !item.deletedAt && item.active !== false &&
-        item.content.includes(pathInMarkdown))) {
+    if (!isImagePubliclyReferenced(state, filename)) {
       res.status(404).end();
       return;
     }
     sendTipImage(req, res, { publicImage: true });
   } catch (error) { next(error); }
-});
+}
+
+app.get('/api/v1/tips/images/:filename', handlePublicImage);
+app.get('/api/v1/content/images/:filename', handlePublicImage);
 
 app.get('/api/v1/service-status/webvpn', (req, res) => {
   sendCachedJson(
@@ -612,18 +674,30 @@ app.get('/api/v1/service-status/webvpn', (req, res) => {
 app.get('/api/v1/bootstrap', async (req, res, next) => {
   try {
     const state = await readState();
+    const platform = normalizePlatformParam(req.query.platform);
+    const build = normalizeBuildParam(req.query.build);
+    const now = Date.now();
+    const latest = selectLatestAnnouncement(state.announcements, { platform, build, now });
+    const stableData = {
+      protocolVersion: 2,
+      version: publicVersionPayload(state).data,
+      latestAnnouncement: publicAnnouncement(latest),
+      webVpnStatus: publicWebVpnStatus(),
+      notices: buildNoticesBootstrap(state.announcements, { platform, build, now }),
+      update: buildUpdateBootstrap(state, { platform: platform ?? 'android' })
+    };
     sendCachedJson(
       req,
       res,
       {
         success: true,
         data: {
-          version: publicVersionPayload(state).data,
-          latestAnnouncement: publicAnnouncement(selectLatestAnnouncement(state.announcements)),
-          webVpnStatus: publicWebVpnStatus()
+          ...stableData,
+          serverTime: new Date(now).toISOString(),
         }
       },
-      30
+      0,
+      { success: true, data: stableData }
     );
   } catch (error) {
     next(error);
@@ -955,9 +1029,19 @@ app.get('/api/v1/feedback/:id', async (req, res, next) => {
   }
 });
 
+app.get('/admin/assets/admin.css', (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.type('text/css').sendFile(adminCssFile);
+});
+
+app.get('/admin/assets/admin.js', (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.type('application/javascript').sendFile(adminJsFile);
+});
+
 app.use('/admin', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.method === 'POST' && req.path === '/tips/images') {
+  if (req.method === 'POST' && (req.path === '/tips/images' || req.path === '/content/images')) {
     requireAdmin(req, res, next);
     return;
   }
@@ -1116,14 +1200,30 @@ app.get('/admin', requireAdmin, async (req, res, next) => {
   try {
     const state = await readState();
     const feedbackItems = allFeedback(state);
-    const announcementItems = ordered(state.announcements.filter((item) => !item.deletedAt));
+    const activeAnnouncements = state.announcements.filter((item) => !item.deletedAt);
+    const now = Date.now();
+    const announcementSummary = {
+      urgentBanners: activeAnnouncements.filter((item) => isReminderActive(item, now) && item.level === 'urgent').length,
+      activePopups: activeAnnouncements.filter((item) =>
+        isReminderActive(item, now) && (item.level === 'important' || (item.level === 'urgent' && item.popupOnUrgent))).length,
+      activeReminders: activeAnnouncements.filter((item) => isReminderActive(item, now)).length,
+      scheduled: activeAnnouncements.filter((item) => announcementLifecycleState(item, now) === 'scheduled').length,
+    };
+    const latestAndroid = latestPublishedAndroidRelease(state);
+    const latestIos = latestPublishedIosRelease(state);
+    const releaseSummary = {
+      androidVersion: latestAndroid?.version ?? '',
+      androidBuild: latestAndroid?.android?.build ?? state.meta.latestBuild,
+      iosVersion: latestIos ? `${latestIos.ios.version} (#${latestIos.ios.build})` : '',
+    };
     const presence = engagementStore.presenceStats();
 
     res.status(200).send(
       renderDashboard({
         state,
         feedbackItems,
-        announcementItems,
+        announcementSummary,
+        releaseSummary,
         presence,
         webVpnStatus: publicWebVpnStatus(),
         message: trimText(req.query.message ?? ''),
@@ -1136,30 +1236,261 @@ app.get('/admin', requireAdmin, async (req, res, next) => {
   }
 });
 
-app.get('/admin/version', requireAdmin, async (req, res, next) => {
+function parseAnnouncementForm(body, existing = null) {
+  const title = trimText(body.title);
+  const content = trimText(body.content);
+  if (!title || !content) {
+    throw new Error('标题和正文不能为空。');
+  }
+  validateLength(title, 160, '标题');
+  validateRichMarkdown(content, { maxLength: 12000, label: '正文' });
+
+  const hasExtended = Object.hasOwn(body, 'level');
+  if (!hasExtended && existing) {
+    return {
+      title,
+      content,
+      plainSummary: stripMarkdown(content),
+    };
+  }
+
+  const levelRaw = trimText(body.level || (existing?.level ?? 'normal'));
+  if (!ANNOUNCEMENT_LEVELS.has(levelRaw)) {
+    throw new Error('公告级别无效。');
+  }
+  const startsAt = parseBeijingDateTime(body.startsAt, '定时生效时间');
+  const reminderExpiresAt = parseBeijingDateTime(body.reminderExpiresAt, '提醒截止时间');
+  const expiresAt = parseBeijingDateTime(body.expiresAt, '列表下线时间');
+  if (startsAt && expiresAt && Date.parse(expiresAt) <= Date.parse(startsAt)) {
+    throw new Error('列表下线时间必须晚于定时生效时间。');
+  }
+  if (startsAt && reminderExpiresAt && Date.parse(reminderExpiresAt) <= Date.parse(startsAt)) {
+    throw new Error('提醒截止时间必须晚于定时生效时间。');
+  }
+
+  const rawPlatforms = Array.isArray(body.platforms)
+    ? body.platforms
+    : body.platforms
+      ? [body.platforms]
+      : [];
+  const platforms = [...new Set(rawPlatforms.map((value) => trimText(value).toLowerCase()).filter((v) => PLATFORMS.has(v)))];
+  const minBuild = toOptionalPositiveInt(body.minBuild);
+  const maxBuild = toOptionalPositiveInt(body.maxBuild);
+  if (minBuild !== null && maxBuild !== null && minBuild > maxBuild) {
+    throw new Error('最低逻辑 Build 不能大于最高逻辑 Build。');
+  }
+
+  const delayParsed = Number.parseInt(String(body.confirmDelaySeconds ?? '0'), 10);
+  const confirmDelaySeconds = Number.isFinite(delayParsed) && delayParsed > 0
+    ? Math.min(delayParsed, 10)
+    : 0;
+
+  return {
+    title,
+    content,
+    plainSummary: stripMarkdown(content),
+    level: levelRaw,
+    bannerDismissible: levelRaw === 'urgent' ? isTruthy(body.bannerDismissible) : true,
+    popupOnUrgent: levelRaw === 'urgent' ? isTruthy(body.popupOnUrgent) : false,
+    confirmDelaySeconds: levelRaw === 'normal' ? 0 : confirmDelaySeconds,
+    legacyPromptEnabled: levelRaw === 'normal' ? false : isTruthy(body.legacyPromptEnabled),
+    startsAt,
+    reminderExpiresAt: levelRaw === 'normal' ? null : reminderExpiresAt,
+    expiresAt,
+    target: {
+      platforms: platforms.length ? platforms : ['android', 'ios'],
+      minBuild,
+      maxBuild,
+    },
+  };
+}
+
+app.post('/admin/preview/markdown', requireAdmin, (req, res) => {
   try {
-    const state = await readState();
-    res.status(200).send(renderVersionPage({
-      state,
-      message: trimText(req.query.message ?? ''),
-      csrfToken: res.locals.csrfToken,
-      admin: req.admin
-    }));
+    const content = String(req.body?.content ?? '');
+    const html = renderRichMarkdown(content, { maxLength: 12000, label: '正文' })
+      .replaceAll('src="/api/v1/tips/images/', 'src="/admin/content/images/')
+      .replaceAll('src="/api/v1/content/images/', 'src="/admin/content/images/');
+    res.json({ success: true, html });
   } catch (error) {
-    next(error);
+    res.status(400).json({
+      success: false,
+      error: error instanceof Error ? error.message : '格式校验未通过。',
+    });
   }
 });
 
-function registerContentRoutes(route, key, label) {
-  const auditName = key === 'tips' ? 'tip' : 'announcement';
+app.get('/admin/announcements', requireAdmin, async (req, res, next) => {
+  try {
+    const state = await readState();
+    const filterRaw = trimText(req.query.filter ?? 'all');
+    const filter = ['all', 'live', 'scheduled', 'expired', 'draft'].includes(filterRaw) ? filterRaw : 'all';
+    res.send(renderAnnouncementsListPage({
+      items: ordered(state.announcements.filter((item) => !item.deletedAt)),
+      filter,
+      message: trimText(req.query.message ?? ''),
+      csrfToken: res.locals.csrfToken,
+      admin: req.admin,
+    }));
+  } catch (error) { next(error); }
+});
+
+app.get('/admin/announcements/new', requireAdmin, (req, res) => {
+  res.send(renderAnnouncementEditorPage({
+    item: null,
+    csrfToken: res.locals.csrfToken,
+    admin: req.admin,
+  }));
+});
+
+app.get('/admin/announcements/:id/edit', requireAdmin, async (req, res, next) => {
+  try {
+    const state = await readState();
+    const item = state.announcements.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+    if (!item) { res.status(404).send('公告不存在。'); return; }
+    res.send(renderAnnouncementEditorPage({
+      item,
+      csrfToken: res.locals.csrfToken,
+      admin: req.admin,
+    }));
+  } catch (error) { next(error); }
+});
+
+app.post('/admin/announcements', requireAdmin, async (req, res, next) => {
+  try {
+    const parsed = parseAnnouncementForm(req.body);
+    const active = isTruthy(req.body.active);
+    const status = active ? 'published' : 'draft';
+    const now = nowIso();
+    const id = makeId('ann');
+    await mutateState((state) => {
+      const sortOrder = active ? nextSortOrder(publicItems(state.announcements)) : 0;
+      state.announcements.unshift(normalizeAnnouncement({
+        id,
+        ...parsed,
+        status,
+        active,
+        reminderRevision: 1,
+        publishedAt: active ? now : null,
+        sortOrder,
+        createdAt: now,
+        updatedAt: now,
+      }));
+    });
+    adminStore.audit(req.admin.id, 'announcement.create', 'announcement', id, `${status}:${parsed.level}`);
+    adminRedirectWithMessage(res, '/admin/announcements', '公告已创建。');
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/announcements/:id/edit', requireAdmin, async (req, res, next) => {
+  try {
+    const reNotify = isTruthy(req.body.reNotify);
+    const result = await mutateState((state) => {
+      const item = state.announcements.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return null;
+      const parsed = parseAnnouncementForm(req.body, item);
+      Object.assign(item, parsed);
+      if (reNotify) {
+        item.reminderRevision = Number(item.reminderRevision ?? 1) + 1;
+      }
+      item.updatedAt = nowIso();
+      return item;
+    });
+    if (!result) { res.status(404).send('公告不存在。'); return; }
+    adminStore.audit(
+      req.admin.id,
+      'announcement.edit',
+      'announcement',
+      req.params.id,
+      reNotify ? `re-notify:r${result.reminderRevision}` : `silent:r${result.reminderRevision}`
+    );
+    adminRedirectWithMessage(
+      res,
+      '/admin/announcements',
+      reNotify ? `公告已保存，已升级至修订 r${result.reminderRevision} 并将重新提醒用户。` : '公告已静默保存。'
+    );
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/announcements/:id/visibility', requireAdmin, async (req, res, next) => {
+  try {
+    const active = isTruthy(req.body.active);
+    const updated = await mutateState((state) => {
+      const item = state.announcements.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      const wasDraft = item.status === 'draft' || item.active === false;
+      if (active && wasDraft) {
+        item.sortOrder = nextSortOrder(publicItems(state.announcements));
+        item.publishedAt = item.publishedAt ?? nowIso();
+      }
+      item.status = active ? 'published' : 'draft';
+      item.active = active;
+      item.updatedAt = nowIso();
+      return true;
+    });
+    if (!updated) { res.status(404).send('公告不存在。'); return; }
+    adminStore.audit(req.admin.id, 'announcement.visibility', 'announcement', req.params.id, active ? 'public' : 'private');
+    adminRedirectWithMessage(res, '/admin/announcements', active ? '已公开。' : '已撤回到待选择。');
+  } catch (error) { next(error); }
+});
+
+app.post('/admin/announcements/:id/stop-reminder', requireAdmin, async (req, res, next) => {
+  try {
+    const updated = await mutateState((state) => {
+      const item = state.announcements.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      item.level = 'normal';
+      item.legacyPromptEnabled = false;
+      item.popupOnUrgent = false;
+      item.reminderExpiresAt = nowIso();
+      item.updatedAt = nowIso();
+      return true;
+    });
+    if (!updated) { res.status(404).send('公告不存在。'); return; }
+    adminStore.audit(req.admin.id, 'announcement.stop_reminder', 'announcement', req.params.id);
+    adminRedirectWithMessage(res, '/admin/announcements', '已停止主动提醒，正文仍保留在系统公告列表中。');
+  } catch (error) { next(error); }
+});
+
+app.post('/admin/announcements/:id/move', requireAdmin, async (req, res, next) => {
+  try {
+    const direction = trimText(req.body.direction);
+    if (!['up', 'down'].includes(direction)) { res.status(400).send('排序方向无效。'); return; }
+    const moved = await mutateState((state) => moveItem(state.announcements, req.params.id, direction));
+    if (!moved) { res.status(400).send('无法移动到该位置。'); return; }
+    adminStore.audit(req.admin.id, 'announcement.move', 'announcement', req.params.id, direction);
+    adminRedirectWithMessage(res, '/admin/announcements', '顺序已调整。');
+  } catch (error) { next(error); }
+});
+
+app.post('/admin/announcements/:id/delete', requireAdmin, async (req, res, next) => {
+  try {
+    const deleted = await mutateState((state) => {
+      const item = state.announcements.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      if (item.status === 'published' || item.active !== false) return 'public';
+      item.deletedAt = nowIso();
+      item.status = 'draft';
+      item.active = false;
+      return true;
+    });
+    if (deleted === 'public') { res.status(409).send('请先撤回到待选择，再删除。'); return; }
+    if (!deleted) { res.status(404).send('公告不存在。'); return; }
+    adminStore.audit(req.admin.id, 'announcement.delete', 'announcement', req.params.id);
+    adminRedirectWithMessage(res, '/admin/announcements', '公告已删除。');
+  } catch (error) { next(error); }
+});
+
+function registerTipRoutes() {
+  const route = '/admin/tips';
   app.get(route, requireAdmin, async (req, res, next) => {
     try {
       const state = await readState();
       res.send(renderContentListPage({
-        kind: key, label,
-        items: ordered(state[key].filter((item) => !item.deletedAt)),
+        kind: 'tips', label: '使用提示',
+        items: ordered(state.tips.filter((item) => !item.deletedAt)),
         message: trimText(req.query.message ?? ''),
-        image: key === 'tips' ? trimText(req.query.image ?? '') : '',
+        image: trimText(req.query.image ?? ''),
         csrfToken: res.locals.csrfToken,
         admin: req.admin,
         renderMarkdown: renderTipMarkdown
@@ -1174,18 +1505,17 @@ function registerContentRoutes(route, key, label) {
       const active = isTruthy(req.body.active);
       if (!title || !content) { res.status(400).send('标题和正文不能为空。'); return; }
       validateLength(title, 160, '标题');
-      validateLength(content, key === 'tips' ? 12000 : 4000, '正文');
-      if (key === 'tips') validateTipMarkdown(content);
-      const id = makeId(key === 'tips' ? 'tip' : 'ann');
+      validateTipMarkdown(content);
+      const id = makeId('tip');
       await mutateState((state) => {
-        state[key].unshift({
+        state.tips.unshift({
           id, title, content, active,
-          sortOrder: active ? nextSortOrder(publicItems(state[key])) : 0,
+          sortOrder: active ? nextSortOrder(publicItems(state.tips)) : 0,
           createdAt: nowIso(), updatedAt: nowIso()
         });
       });
-      adminStore.audit(req.admin.id, `${auditName}.create`, auditName, id, active ? 'public' : 'private');
-      adminRedirectWithMessage(res, route, `${label}已创建。`);
+      adminStore.audit(req.admin.id, 'tip.create', 'tip', id, active ? 'public' : 'private');
+      adminRedirectWithMessage(res, route, '使用提示已创建。');
     } catch (error) { contentRouteError(error, res, next); }
   });
 
@@ -1195,10 +1525,9 @@ function registerContentRoutes(route, key, label) {
       const content = trimText(req.body.content);
       if (!title || !content) { res.status(400).send('标题和正文不能为空。'); return; }
       validateLength(title, 160, '标题');
-      validateLength(content, key === 'tips' ? 12000 : 4000, '正文');
-      if (key === 'tips') validateTipMarkdown(content);
+      validateTipMarkdown(content);
       const updated = await mutateState((state) => {
-        const item = state[key].find((entry) => entry.id === req.params.id && !entry.deletedAt);
+        const item = state.tips.find((entry) => entry.id === req.params.id && !entry.deletedAt);
         if (!item) return false;
         item.title = title;
         item.content = content;
@@ -1206,8 +1535,8 @@ function registerContentRoutes(route, key, label) {
         return true;
       });
       if (!updated) { res.status(404).send('内容不存在。'); return; }
-      adminStore.audit(req.admin.id, `${auditName}.edit`, auditName, req.params.id);
-      adminRedirectWithMessage(res, route, `${label}已保存。`);
+      adminStore.audit(req.admin.id, 'tip.edit', 'tip', req.params.id);
+      adminRedirectWithMessage(res, route, '使用提示已保存。');
     } catch (error) { contentRouteError(error, res, next); }
   });
 
@@ -1215,17 +1544,17 @@ function registerContentRoutes(route, key, label) {
     try {
       const active = isTruthy(req.body.active);
       const updated = await mutateState((state) => {
-        const item = state[key].find((entry) => entry.id === req.params.id && !entry.deletedAt);
+        const item = state.tips.find((entry) => entry.id === req.params.id && !entry.deletedAt);
         if (!item) return false;
         if (active && item.active === false) {
-          item.sortOrder = nextSortOrder(publicItems(state[key]));
+          item.sortOrder = nextSortOrder(publicItems(state.tips));
         }
         item.active = active;
         item.updatedAt = nowIso();
         return true;
       });
       if (!updated) { res.status(404).send('内容不存在。'); return; }
-      adminStore.audit(req.admin.id, `${auditName}.visibility`, auditName, req.params.id, active ? 'public' : 'private');
+      adminStore.audit(req.admin.id, 'tip.visibility', 'tip', req.params.id, active ? 'public' : 'private');
       adminRedirectWithMessage(res, route, active ? '已公开。' : '已撤回到待选择。');
     } catch (error) { next(error); }
   });
@@ -1234,9 +1563,9 @@ function registerContentRoutes(route, key, label) {
     try {
       const direction = trimText(req.body.direction);
       if (!['up', 'down'].includes(direction)) { res.status(400).send('排序方向无效。'); return; }
-      const moved = await mutateState((state) => moveItem(state[key], req.params.id, direction));
+      const moved = await mutateState((state) => moveItem(state.tips, req.params.id, direction));
       if (!moved) { res.status(400).send('无法移动到该位置。'); return; }
-      adminStore.audit(req.admin.id, `${auditName}.move`, auditName, req.params.id, direction);
+      adminStore.audit(req.admin.id, 'tip.move', 'tip', req.params.id, direction);
       adminRedirectWithMessage(res, route, '顺序已调整。');
     } catch (error) { next(error); }
   });
@@ -1244,7 +1573,7 @@ function registerContentRoutes(route, key, label) {
   app.post(`${route}/:id/delete`, requireAdmin, async (req, res, next) => {
     try {
       const deleted = await mutateState((state) => {
-        const item = state[key].find((entry) => entry.id === req.params.id && !entry.deletedAt);
+        const item = state.tips.find((entry) => entry.id === req.params.id && !entry.deletedAt);
         if (!item) return false;
         if (item.active !== false) return 'public';
         item.deletedAt = nowIso();
@@ -1253,14 +1582,13 @@ function registerContentRoutes(route, key, label) {
       });
       if (deleted === 'public') { res.status(409).send('请先撤回到待选择，再删除。'); return; }
       if (!deleted) { res.status(404).send('内容不存在。'); return; }
-      adminStore.audit(req.admin.id, `${auditName}.delete`, auditName, req.params.id);
-      adminRedirectWithMessage(res, route, `${label}已删除。`);
+      adminStore.audit(req.admin.id, 'tip.delete', 'tip', req.params.id);
+      adminRedirectWithMessage(res, route, '使用提示已删除。');
     } catch (error) { next(error); }
   });
 }
 
-registerContentRoutes('/admin/announcements', 'announcements', '公告');
-registerContentRoutes('/admin/tips', 'tips', '使用提示');
+registerTipRoutes();
 
 app.get('/admin/assets/tip-editor.js', requireAdmin, (req, res) => {
   res.type('application/javascript').sendFile(tipEditorScript);
@@ -1270,8 +1598,12 @@ app.get('/admin/tips/images/:filename', requireAdmin, (req, res) => {
   sendTipImage(req, res, { publicImage: false });
 });
 
-app.post('/admin/tips/images', requireAdmin, tipImageRateLimit, receiveTipImage, requireCsrf,
-  async (req, res, next) => {
+app.get('/admin/content/images/:filename', requireAdmin, (req, res) => {
+  sendTipImage(req, res, { publicImage: false });
+});
+
+function createAdminImageUploadHandler(publicPrefix) {
+  return async (req, res, next) => {
     try {
       if (!req.file) { res.status(400).send('请选择图片。'); return; }
       const extension = imageType(req.file.buffer);
@@ -1280,14 +1612,289 @@ app.post('/admin/tips/images', requireAdmin, tipImageRateLimit, receiveTipImage,
       const filename = `${crypto.randomUUID()}.${extension}`;
       await writeFile(path.join(tipImageDir, filename), req.file.buffer, { flag: 'wx', mode: 0o600 });
       adminStore.audit(req.admin.id, 'tips.image_upload', 'tip_image', filename);
-      const imageUrl = `/api/v1/tips/images/${filename}`;
+      const imageUrl = `${publicPrefix}/${filename}`;
       if ((req.get('accept') ?? '').includes('application/json')) {
         res.json({ success: true, data: { url: imageUrl } });
       } else {
         res.redirect('/admin/tips?image=' + encodeURIComponent(imageUrl));
       }
     } catch (error) { next(error); }
-  });
+  };
+}
+
+app.post('/admin/tips/images', requireAdmin, tipImageRateLimit, receiveTipImage, requireCsrf,
+  createAdminImageUploadHandler('/api/v1/tips/images'));
+app.post('/admin/content/images', requireAdmin, tipImageRateLimit, receiveTipImage, requireCsrf,
+  createAdminImageUploadHandler('/api/v1/content/images'));
+
+function parseReleaseForm(body) {
+  const version = trimText(body.version);
+  const build = Number.parseInt(String(body.build ?? ''), 10);
+  if (!version) throw new Error('版本号不能为空。');
+  validateLength(version, 40, '版本号');
+  if (!Number.isFinite(build) || build < 1) throw new Error('Build 号必须是正整数。');
+
+  const title = trimText(body.title) || `ShuYo ${version}`;
+  validateLength(title, 160, '更新标题');
+  const changelog = trimText(body.changelog);
+  if (changelog) {
+    validateRichMarkdown(changelog, { maxLength: 12000, label: '更新日志' });
+  }
+
+  const androidStatus = trimText(body.androidStatus || 'draft');
+  if (!ANDROID_RELEASE_STATUSES.has(androidStatus)) throw new Error('Android 状态无效。');
+  const androidBuild = toOptionalPositiveInt(body.androidBuild) ?? build;
+  const androidApkUrl = validateHttpsUrl(body.androidApkUrl, 'APK 下载地址');
+  const androidSha256 = validateSha256(body.androidSha256);
+  const androidSizeBytes = toOptionalPositiveInt(body.androidSizeBytes);
+  const androidFallbackUrl = validateHttpsUrl(body.androidFallbackUrl, '备用浏览器下载页');
+
+  const iosStatus = trimText(body.iosStatus || 'draft');
+  if (!IOS_RELEASE_STATUSES.has(iosStatus)) throw new Error('iOS 状态无效。');
+  const iosPromptMode = trimText(body.iosPromptMode || 'auto_when_store_ready');
+  if (!IOS_PROMPT_MODES.has(iosPromptMode)) throw new Error('iOS 提醒策略无效。');
+  const iosVersion = trimText(body.iosVersion) || version;
+  const iosBuild = toOptionalPositiveInt(body.iosBuild) ?? build;
+  const iosAppStoreUrl = validateHttpsUrl(body.iosAppStoreUrl, 'App Store 链接');
+  const iosNoDownloadLink = isTruthy(body.iosNoDownloadLink);
+
+  return {
+    version,
+    build,
+    title,
+    changelog,
+    plainSummary: stripMarkdown(changelog),
+    android: {
+      status: androidStatus,
+      build: androidBuild,
+      artifacts: androidApkUrl
+        ? { 'arm64-v8a': { url: androidApkUrl, sha256: androidSha256, sizeBytes: androidSizeBytes } }
+        : {},
+      fallbackUrl: androidFallbackUrl,
+    },
+    ios: {
+      status: iosStatus,
+      version: iosVersion,
+      build: iosBuild,
+      promptMode: iosPromptMode,
+      noDownloadLink: iosNoDownloadLink,
+      appStoreUrl: iosAppStoreUrl,
+    },
+  };
+}
+
+function assertMinBuildSafety(state) {
+  const androidMin = state.updatePolicy.android.minSupportedBuild;
+  if (androidMin > 0) {
+    const latestAndroid = latestPublishedAndroidRelease(state);
+    if (!latestAndroid || androidMin > latestAndroid.android.build) {
+      throw new Error('最低兼容 Build（Android）不能高于当前最新已发布版本，请先降低最低兼容 Build 或保留更高已发布版本。');
+    }
+  }
+  const iosMin = state.updatePolicy.ios.minSupportedBuild;
+  if (iosMin > 0) {
+    const latestIos = latestPublishedIosRelease(state);
+    if (!latestIos || iosMin > latestIos.ios.build) {
+      throw new Error('最低兼容 Build（iOS）不能高于当前最新已发布版本，请先降低最低兼容 Build 或保留更高已发布版本。');
+    }
+  }
+}
+
+app.get('/admin/version', requireAdmin, async (req, res, next) => {
+  try {
+    const state = await readState();
+    res.status(200).send(renderReleasesDashboardPage({
+      state,
+      message: trimText(req.query.message ?? ''),
+      errorMessage: trimText(req.query.error ?? ''),
+      csrfToken: res.locals.csrfToken,
+      admin: req.admin,
+    }));
+  } catch (error) { next(error); }
+});
+
+app.get('/admin/releases', requireAdmin, (req, res) => {
+  res.redirect('/admin/version');
+});
+
+app.get('/admin/releases/new', requireAdmin, async (req, res, next) => {
+  try {
+    const state = await readState();
+    res.send(renderReleaseEditorPage({
+      release: null,
+      policy: state.updatePolicy,
+      csrfToken: res.locals.csrfToken,
+      admin: req.admin,
+    }));
+  } catch (error) { next(error); }
+});
+
+app.get('/admin/releases/:id/edit', requireAdmin, async (req, res, next) => {
+  try {
+    const state = await readState();
+    const release = state.releases.find((item) => item.id === req.params.id && !item.deletedAt);
+    if (!release) { res.status(404).send('版本记录不存在。'); return; }
+    res.send(renderReleaseEditorPage({
+      release,
+      policy: state.updatePolicy,
+      csrfToken: res.locals.csrfToken,
+      admin: req.admin,
+    }));
+  } catch (error) { next(error); }
+});
+
+app.post('/admin/version/policy', requireAdmin, async (req, res, next) => {
+  try {
+    const androidPromptEnabled = isTruthy(req.body.androidPromptEnabled);
+    const androidMinSupportedBuild = Number.parseInt(String(req.body.androidMinSupportedBuild ?? '0'), 10);
+    const androidSnoozeDays = Number.parseInt(String(req.body.androidSnoozeDays ?? '3'), 10);
+    const androidAllowedHosts = String(req.body.androidAllowedHosts ?? '')
+      .split(/[\s,，]+/)
+      .map((host) => host.trim().toLowerCase())
+      .filter((host) => /^[a-z0-9.-]+$/.test(host));
+    const iosPromptEnabled = isTruthy(req.body.iosPromptEnabled);
+    const iosMinSupportedBuild = Number.parseInt(String(req.body.iosMinSupportedBuild ?? '0'), 10);
+    const iosSnoozeDays = Number.parseInt(String(req.body.iosSnoozeDays ?? '3'), 10);
+    const iosDefaultAppStoreUrl = validateHttpsUrl(req.body.iosDefaultAppStoreUrl, 'App Store 链接');
+
+    if (!Number.isFinite(androidMinSupportedBuild) || androidMinSupportedBuild < 0 ||
+        !Number.isFinite(iosMinSupportedBuild) || iosMinSupportedBuild < 0) {
+      throw new Error('最低兼容 Build 必须是非负整数。');
+    }
+
+    await mutateState((state) => {
+      state.updatePolicy.android.promptEnabled = androidPromptEnabled;
+      state.updatePolicy.android.minSupportedBuild = androidMinSupportedBuild;
+      state.updatePolicy.android.snoozeDays = Math.min(Math.max(Number.isFinite(androidSnoozeDays) ? androidSnoozeDays : 3, 1), 30);
+      if (androidAllowedHosts.length) {
+        state.updatePolicy.android.allowedDownloadHosts = [...new Set(androidAllowedHosts)];
+      }
+      state.updatePolicy.ios.promptEnabled = iosPromptEnabled;
+      state.updatePolicy.ios.minSupportedBuild = iosMinSupportedBuild;
+      state.updatePolicy.ios.snoozeDays = Math.min(Math.max(Number.isFinite(iosSnoozeDays) ? iosSnoozeDays : 3, 1), 30);
+      state.updatePolicy.ios.defaultAppStoreUrl = iosDefaultAppStoreUrl;
+      assertMinBuildSafety(state);
+      syncLegacyMeta(state);
+    });
+    adminStore.audit(
+      req.admin.id,
+      'version.policy_update',
+      'version',
+      'policy',
+      `android>=${androidMinSupportedBuild}, ios>=${iosMinSupportedBuild}`
+    );
+    adminRedirectWithMessage(res, '/admin/version', '双端更新策略已保存。');
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/releases', requireAdmin, async (req, res, next) => {
+  try {
+    const parsed = parseReleaseForm(req.body);
+    const now = nowIso();
+    const id = makeId('rel');
+    await mutateState((state) => {
+      const entry = normalizeRelease({
+        id,
+        ...parsed,
+        android: {
+          ...parsed.android,
+          publishedAt: parsed.android.status === 'published' ? now : null,
+        },
+        ios: {
+          ...parsed.ios,
+          publishedAt: (parsed.ios.status === 'published' || parsed.ios.status === 'phased') ? now : null,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      state.releases.unshift(entry);
+      assertMinBuildSafety(state);
+      syncLegacyMeta(state);
+    });
+    adminStore.audit(req.admin.id, 'release.create', 'release', id, `${parsed.version}+${parsed.build}`);
+    adminRedirectWithMessage(res, '/admin/version', `版本 ${parsed.version} 已创建。`);
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/releases/:id/edit', requireAdmin, async (req, res, next) => {
+  try {
+    const parsed = parseReleaseForm(req.body);
+    const now = nowIso();
+    const updated = await mutateState((state) => {
+      const item = state.releases.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      const androidPublishedAt = parsed.android.status === 'published'
+        ? (item.android?.publishedAt ?? now)
+        : item.android?.publishedAt ?? null;
+      const iosPublishedAt = (parsed.ios.status === 'published' || parsed.ios.status === 'phased')
+        ? (item.ios?.publishedAt ?? now)
+        : item.ios?.publishedAt ?? null;
+      Object.assign(item, {
+        ...parsed,
+        android: { ...parsed.android, publishedAt: androidPublishedAt },
+        ios: { ...parsed.ios, publishedAt: iosPublishedAt },
+        updatedAt: now,
+      });
+      assertMinBuildSafety(state);
+      syncLegacyMeta(state);
+      return true;
+    });
+    if (!updated) { res.status(404).send('版本记录不存在。'); return; }
+    adminStore.audit(req.admin.id, 'release.edit', 'release', req.params.id, `${parsed.version}+${parsed.build}`);
+    adminRedirectWithMessage(res, '/admin/version', `版本 ${parsed.version} 已保存。`);
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/releases/:id/channel-status', requireAdmin, async (req, res, next) => {
+  try {
+    const channel = trimText(req.body.channel);
+    const status = trimText(req.body.status);
+    if (channel === 'android' && !ANDROID_RELEASE_STATUSES.has(status)) {
+      res.status(400).send('Android 状态无效。');
+      return;
+    }
+    if (channel === 'ios' && !IOS_RELEASE_STATUSES.has(status)) {
+      res.status(400).send('iOS 状态无效。');
+      return;
+    }
+    if (channel !== 'android' && channel !== 'ios') {
+      res.status(400).send('平台参数无效。');
+      return;
+    }
+    const now = nowIso();
+    const updated = await mutateState((state) => {
+      const item = state.releases.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      item[channel].status = status;
+      if (status === 'published' || status === 'phased') {
+        item[channel].publishedAt = item[channel].publishedAt ?? now;
+      }
+      item.updatedAt = now;
+      assertMinBuildSafety(state);
+      syncLegacyMeta(state);
+      return true;
+    });
+    if (!updated) { res.status(404).send('版本记录不存在。'); return; }
+    adminStore.audit(req.admin.id, 'release.channel_status', 'release', req.params.id, `${channel}:${status}`);
+    adminRedirectWithMessage(res, '/admin/version', '渠道发布状态已更新。');
+  } catch (error) { contentRouteError(error, res, next); }
+});
+
+app.post('/admin/releases/:id/delete', requireAdmin, async (req, res, next) => {
+  try {
+    const result = await mutateState((state) => {
+      const item = state.releases.find((entry) => entry.id === req.params.id && !entry.deletedAt);
+      if (!item) return false;
+      if (item.android?.status !== 'draft' || item.ios?.status !== 'draft') return 'active';
+      item.deletedAt = nowIso();
+      return true;
+    });
+    if (result === 'active') { res.status(409).send('仅双端均为草稿状态的版本可删除。'); return; }
+    if (!result) { res.status(404).send('版本记录不存在。'); return; }
+    adminStore.audit(req.admin.id, 'release.delete', 'release', req.params.id);
+    adminRedirectWithMessage(res, '/admin/version', '版本草稿已删除。');
+  } catch (error) { next(error); }
+});
 
 app.get('/admin/feedback', requireAdmin, async (req, res, next) => {
   try {
@@ -1322,6 +1929,7 @@ app.post('/admin/feedback/account-block', requireAdmin, (req, res) => {
   adminRedirectWithMessage(res, req.body.returnTo, blocked ? '账户已拉黑。' : '账户已解除拉黑。');
 });
 
+// Legacy POST /admin/version kept compatible with older forms/tests.
 app.post('/admin/version', requireAdmin, async (req, res, next) => {
   try {
     const appName = trimText(req.body.appName ?? '');
@@ -1330,7 +1938,6 @@ app.post('/admin/version', requireAdmin, async (req, res, next) => {
     const updateTitle = trimText(req.body.updateTitle ?? '');
     const updateMessage = trimText(req.body.updateMessage ?? '');
     const downloadUrl = trimText(req.body.downloadUrl ?? '');
-    const noticeText = trimText(req.body.noticeText ?? '');
     const forceUpdate = isTruthy(req.body.forceUpdate);
 
     if (!latestVersion) {
@@ -1343,16 +1950,55 @@ app.post('/admin/version', requireAdmin, async (req, res, next) => {
       return;
     }
 
+    const now = nowIso();
     await mutateState((state) => {
       state.meta.appName = appName || state.meta.appName;
-      state.meta.latestVersion = latestVersion;
-      state.meta.latestBuild = latestBuild;
-      state.meta.forceUpdate = forceUpdate;
-      state.meta.updateTitle = updateTitle || state.meta.updateTitle;
-      state.meta.updateMessage = updateMessage || '';
-      state.meta.downloadUrl = downloadUrl;
-      state.meta.noticeText = noticeText;
-      state.meta.publishedAt = nowIso();
+      const isApk = /\.apk(?:$|\?)/i.test(downloadUrl) && downloadUrl.startsWith('https://');
+      const existing = state.releases.find((entry) => !entry.deletedAt && entry.build === latestBuild);
+      if (existing) {
+        existing.version = latestVersion;
+        existing.title = updateTitle || existing.title;
+        existing.changelog = updateMessage || existing.changelog;
+        existing.plainSummary = stripMarkdown(existing.changelog);
+        existing.android.status = 'published';
+        existing.android.build = latestBuild;
+        existing.android.publishedAt = existing.android.publishedAt ?? now;
+        if (isApk) {
+          existing.android.artifacts = {
+            ...existing.android.artifacts,
+            'arm64-v8a': {
+              url: downloadUrl,
+              sha256: existing.android.artifacts?.['arm64-v8a']?.sha256 ?? '',
+              sizeBytes: existing.android.artifacts?.['arm64-v8a']?.sizeBytes ?? null,
+            },
+          };
+        } else if (downloadUrl) {
+          existing.android.fallbackUrl = downloadUrl;
+        }
+        existing.updatedAt = now;
+      } else {
+        state.releases.unshift(normalizeRelease({
+          id: makeId('rel'),
+          version: latestVersion,
+          build: latestBuild,
+          title: updateTitle || `ShuYo ${latestVersion}`,
+          changelog: updateMessage,
+          createdAt: now,
+          updatedAt: now,
+          android: {
+            status: 'published',
+            build: latestBuild,
+            publishedAt: now,
+            artifacts: isApk ? { 'arm64-v8a': { url: downloadUrl, sha256: '', sizeBytes: null } } : {},
+            fallbackUrl: isApk ? '' : downloadUrl,
+          },
+          ios: { status: 'draft', version: latestVersion, build: latestBuild },
+        }));
+      }
+      if (forceUpdate) {
+        state.updatePolicy.android.minSupportedBuild = latestBuild;
+      }
+      syncLegacyMeta(state);
     });
     adminStore.audit(req.admin.id, 'version.update', 'version', 'current');
 
@@ -1621,7 +2267,7 @@ if (process.env.NODE_ENV !== 'test') {
   shareCleanupTimer.unref();
   startTipImageCleanup({
     directory: tipImageDir,
-    loadTips: async () => (await readState()).tips,
+    loadState: () => readState(),
   });
   app.listen(port, '0.0.0.0', () => {
     console.log(`Lehu update feedback server listening on ${port}`);
