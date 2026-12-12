@@ -106,9 +106,33 @@ const app = express();
 const port = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const adminStore = new AdminStore({ filename: dataDir + '/admins.sqlite' });
 const {
-  currentAdmin, requireAdmin, requireSuperadmin, requireCsrf,
+  currentAdmin, requireAdmin: requireAdminBase, requireSuperadmin, requireCsrf,
   createLoginCsrf, checkLoginCsrf, clearLoginCsrf, registerSession, clearSession
 } = createAdminAuth(adminStore);
+
+function requireAdmin(req, res, next) {
+  requireAdminBase(req, res, async () => {
+    try {
+      if (req.method === 'GET' && !req.path.startsWith('/assets/') && !req.path.includes('/images/')) {
+        const state = await readState();
+        const legacyOpen = (state.feedback ?? []).filter((item) => item.status === 'open').length;
+        const appFeedbackOpen = engagementStore.openFeedbackCount() + legacyOpen;
+        const rateFeedbackOpen = req.admin.role === 'superadmin' ? reviewStore.openFeedbackCount() : 0;
+        req.admin = {
+          ...req.admin,
+          navCounts: {
+            appFeedbackOpen,
+            rateFeedbackOpen,
+            totalFeedbackOpen: appFeedbackOpen + rateFeedbackOpen,
+          },
+        };
+      }
+      next();
+    } catch (error) {
+      next(error);
+    }
+  });
+}
 const studentIdentityStore = new StudentIdentityStore({
   filename: `${dataDir}/accounts.sqlite`,
   hmacSecret: process.env.STUDENT_ID_HMAC_SECRET,
@@ -1199,33 +1223,123 @@ app.get('/admin/audit', requireAdmin, requireSuperadmin, (req, res) => {
 app.get('/admin', requireAdmin, async (req, res, next) => {
   try {
     const state = await readState();
-    const feedbackItems = allFeedback(state);
-    const activeAnnouncements = state.announcements.filter((item) => !item.deletedAt);
+    const isSuper = req.admin.role === 'superadmin';
+    const appFeedbackItems = allFeedback(state);
+    const blockedDeviceSet = new Set(
+      (state.blockedFeedbackDevices ?? []).map((entry) => String(entry.deviceId ?? '').trim()).filter(Boolean)
+    );
+    const rateFeedbackItems = isSuper ? reviewStore.listFeedback() : [];
+
+    const unifiedFeedback = [
+      ...appFeedbackItems.map((item) => ({
+        channel: 'app',
+        id: item.id,
+        href: `/admin/feedback/${encodeURIComponent(item.id)}`,
+        title: item.title || '未命名反馈',
+        subtitle: '',
+        content: item.content,
+        status: item.status,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        appVersion: item.appVersion || '',
+        platform: item.platform || '',
+        legacy: item.source !== 'student',
+        blocked: item.source === 'student'
+          ? Boolean(item.blocked)
+          : blockedDeviceSet.has(String(item.deviceId ?? '').trim()),
+      })),
+      ...rateFeedbackItems.map((item) => ({
+        channel: 'rate',
+        id: item.id,
+        href: `/admin/rate/feedback/${encodeURIComponent(item.id)}`,
+        title: item.kindLabel || item.kind,
+        subtitle: item.unit
+          ? `${item.unit.course.name}（${item.unit.course.id}）· ${item.unit.teacher.name}`
+          : item.course
+            ? `${item.course.name}（${item.course.id}）`
+            : '',
+        content: item.content,
+        status: item.status,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        appVersion: item.appVersion || '',
+        platform: item.platform || '',
+        legacy: false,
+        blocked: Boolean(item.blocked),
+      })),
+    ].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+
+    const pendingInbox = unifiedFeedback.filter((item) => item.status === 'open');
+    const recentHandled = unifiedFeedback.filter((item) => item.status !== 'open').slice(0, 6);
+    const appOpen = appFeedbackItems.filter((item) => item.status === 'open').length;
+    const rateOpen = isSuper ? rateFeedbackItems.filter((item) => item.status === 'open').length : 0;
+
+    const allAnnouncements = state.announcements.filter((item) => !item.deletedAt);
     const now = Date.now();
     const announcementSummary = {
-      urgentBanners: activeAnnouncements.filter((item) => isReminderActive(item, now) && item.level === 'urgent').length,
-      activePopups: activeAnnouncements.filter((item) =>
+      urgentBanners: allAnnouncements.filter((item) => isReminderActive(item, now) && item.level === 'urgent').length,
+      activePopups: allAnnouncements.filter((item) =>
         isReminderActive(item, now) && (item.level === 'important' || (item.level === 'urgent' && item.popupOnUrgent))).length,
-      activeReminders: activeAnnouncements.filter((item) => isReminderActive(item, now)).length,
-      scheduled: activeAnnouncements.filter((item) => announcementLifecycleState(item, now) === 'scheduled').length,
+      activeReminders: allAnnouncements.filter((item) => isReminderActive(item, now)).length,
+      scheduled: allAnnouncements.filter((item) => announcementLifecycleState(item, now) === 'scheduled').length,
+      publicCount: allAnnouncements.filter((item) => announcementLifecycleState(item, now) === 'live').length,
     };
+
+    const priorityRank = (entry) => {
+      if (entry.lifecycle === 'scheduled') return 2;
+      if (entry.level === 'urgent') return 0;
+      return 1;
+    };
+    const activeNoticeItems = allAnnouncements
+      .map((item) => ({
+        ...item,
+        lifecycle: announcementLifecycleState(item, now),
+        reminderLive: isReminderActive(item, now),
+      }))
+      .filter((item) => item.reminderLive || item.lifecycle === 'scheduled')
+      .sort((a, b) => priorityRank(a) - priorityRank(b) || Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+
+    const nonDeletedTips = (state.tips ?? []).filter((item) => !item.deletedAt);
+    const tipsSummary = {
+      publicCount: nonDeletedTips.filter((item) => item.active !== false).length,
+      draftCount: nonDeletedTips.filter((item) => item.active === false).length,
+    };
+
     const latestAndroid = latestPublishedAndroidRelease(state);
     const latestIos = latestPublishedIosRelease(state);
     const releaseSummary = {
       androidVersion: latestAndroid?.version ?? '',
       androidBuild: latestAndroid?.android?.build ?? state.meta.latestBuild,
-      iosVersion: latestIos ? `${latestIos.ios.version} (#${latestIos.ios.build})` : '',
+      androidPublished: Boolean(latestAndroid),
+      iosVersion: latestIos?.ios?.version ?? '',
+      iosBuild: latestIos?.ios?.build ?? null,
+      iosPublished: Boolean(latestIos),
     };
+
     const presence = engagementStore.presenceStats();
+    const presenceTrend = engagementStore.presenceTrend(14);
+    const rateSummary = isSuper ? reviewStore.dashboardSummary() : null;
+    const recentAudit = isSuper ? adminStore.listAudit().slice(0, 5) : [];
 
     res.status(200).send(
       renderDashboard({
         state,
-        feedbackItems,
+        pendingInbox,
+        recentHandled,
+        feedbackCounts: {
+          totalOpen: appOpen + rateOpen,
+          appOpen,
+          rateOpen,
+        },
         announcementSummary,
+        activeNoticeItems,
+        tipsSummary,
         releaseSummary,
+        rateSummary,
         presence,
+        presenceTrend,
         webVpnStatus: publicWebVpnStatus(),
+        recentAudit,
         message: trimText(req.query.message ?? ''),
         csrfToken: res.locals.csrfToken,
         admin: req.admin
@@ -1899,12 +2013,22 @@ app.post('/admin/releases/:id/delete', requireAdmin, async (req, res, next) => {
 app.get('/admin/feedback', requireAdmin, async (req, res, next) => {
   try {
     const state = await readState();
-    const feedbackItems = allFeedback(state);
+    const allItems = allFeedback(state);
+    const status = ['open', 'replied', 'closed'].includes(req.query.status) ? req.query.status : '';
+    const feedbackItems = status ? allItems.filter((item) => item.status === status) : allItems;
+    const counts = {
+      total: allItems.length,
+      open: allItems.filter((item) => item.status === 'open').length,
+      replied: allItems.filter((item) => item.status === 'replied').length,
+      closed: allItems.filter((item) => item.status === 'closed').length,
+    };
 
     res.status(200).send(
       renderFeedbackListPage({
         state,
         feedbackItems,
+        counts,
+        status,
         accountBlocks: engagementStore.listBlocks(),
         message: trimText(req.query.message ?? ''),
         csrfToken: res.locals.csrfToken,
@@ -2180,8 +2304,13 @@ app.post('/admin/rate/accounts/:id/block', requireAdmin, requireSuperadmin, (req
 app.get('/admin/rate/feedback', requireAdmin, requireSuperadmin, (req, res) => {
   const status = ['open', 'replied', 'closed'].includes(req.query.status) ? req.query.status : '';
   res.send(renderRateFeedbackListPage({
-    items: reviewStore.listFeedback(null, status), status, kinds: reviewStore.feedbackKinds(),
-    message: trimText(req.query.message), csrfToken: res.locals.csrfToken, admin: req.admin
+    items: reviewStore.listFeedback(null, status),
+    counts: reviewStore.feedbackCounts(),
+    status,
+    kinds: reviewStore.feedbackKinds(),
+    message: trimText(req.query.message),
+    csrfToken: res.locals.csrfToken,
+    admin: req.admin
   }));
 });
 

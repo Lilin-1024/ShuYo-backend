@@ -824,6 +824,39 @@ class ReviewStore {
     });
   }
 
+  openFeedbackCount() {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM rate_feedback WHERE status = 'open'").get()?.n ?? 0);
+  }
+
+  feedbackCounts() {
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM rate_feedback GROUP BY status').all();
+    const counts = { total: 0, open: 0, replied: 0, closed: 0 };
+    for (const row of rows) {
+      const n = Number(row.n) || 0;
+      counts.total += n;
+      if (Object.hasOwn(counts, row.status)) counts[row.status] = n;
+    }
+    return counts;
+  }
+
+  dashboardSummary(now = new Date()) {
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000).toISOString();
+    const totalReviews = Number(this.db.prepare('SELECT COUNT(*) AS n FROM reviews').get()?.n ?? 0);
+    const reviews7d = Number(this.db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE created_at >= ?').get(sevenDaysAgo)?.n ?? 0);
+    const reviewedUnits = Number(this.db.prepare('SELECT COUNT(*) AS n FROM units WHERE review_count > 0').get()?.n ?? 0);
+    const feedback = this.feedbackCounts();
+    const lastImport = this.catalogImports()[0] ?? null;
+    return {
+      totalReviews,
+      reviews7d,
+      reviewedUnits,
+      feedback,
+      latestCatalogTerm: lastImport?.term ?? '',
+      latestCatalogCourses: lastImport?.report?.courses ?? 0,
+      latestCatalogImportedAt: lastImport?.importedAt ?? null,
+    };
+  }
+
   close() { this.db.close(); }
 }
 

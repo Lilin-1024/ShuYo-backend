@@ -92,6 +92,50 @@ class EngagementStore {
     };
   }
 
+  presenceTrend(days = 14, now = new Date()) {
+    const countDays = Math.max(1, Math.min(Number(days) || 14, 60));
+    const today = dateKey(now);
+    const todayUtc = Date.parse(`${today}T00:00:00Z`);
+    const dayKeys = [];
+    for (let i = countDays - 1; i >= 0; i -= 1) {
+      dayKeys.push(dateKey(new Date(todayUtc - i * 86400000)));
+    }
+    const rows = this.db.prepare(
+      'SELECT day, COUNT(DISTINCT account_key) AS n FROM presence_days WHERE day BETWEEN ? AND ? GROUP BY day'
+    ).all(dayKeys[0], today);
+    const countsByDay = new Map(rows.map((row) => [row.day, Number(row.n) || 0]));
+    const series = dayKeys.map((day) => ({
+      day,
+      label: day.slice(5).replace('-', '/'),
+      count: countsByDay.get(day) ?? 0,
+      isToday: day === today,
+    }));
+    const todayStartIso = new Date(todayUtc - 8 * 3600000).toISOString();
+    const tomorrowStartIso = new Date(todayUtc + 16 * 3600000).toISOString();
+    const newToday = Number(this.db.prepare(
+      'SELECT COUNT(*) AS n FROM presence_accounts WHERE first_seen_at >= ? AND first_seen_at < ?'
+    ).get(todayStartIso, tomorrowStartIso)?.n ?? 0);
+    const todayCount = series[series.length - 1]?.count ?? 0;
+    const yesterdayCount = series.length >= 2 ? series[series.length - 2].count : 0;
+    const peak = series.reduce((max, item) => Math.max(max, item.count), 0);
+    const avg = series.length
+      ? Math.round(series.reduce((sum, item) => sum + item.count, 0) / series.length)
+      : 0;
+    return {
+      series,
+      newToday,
+      todayCount,
+      yesterdayCount,
+      deltaVsYesterday: todayCount - yesterdayCount,
+      peak,
+      avg,
+    };
+  }
+
+  openFeedbackCount() {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE status = 'open'").get()?.n ?? 0);
+  }
+
   isBlocked(accountId) {
     return Boolean(this.db.prepare('SELECT 1 FROM feedback_blocks WHERE account_id = ?').get(accountId));
   }

@@ -245,4 +245,36 @@
   } else if (levelRadios.length > 0) {
     syncLevelFields();
   }
+
+  // 8. Unified dashboard pending feedback channel filter
+  const filterBtns = document.querySelectorAll('[data-inbox-filter]');
+  const inboxList = document.querySelector('[data-inbox-list]');
+  if (filterBtns.length > 0 && inboxList) {
+    let emptyBanner = null;
+    for (const btn of filterBtns) {
+      btn.addEventListener('click', () => {
+        const channel = btn.dataset.inboxFilter || 'all';
+        for (const other of filterBtns) {
+          other.classList.toggle('active', other === btn);
+        }
+        let visibleCount = 0;
+        for (const row of inboxList.querySelectorAll('[data-inbox-channel]')) {
+          const matched = channel === 'all' || row.dataset.inboxChannel === channel;
+          row.classList.toggle('hidden', !matched);
+          if (matched) visibleCount += 1;
+        }
+        if (visibleCount === 0) {
+          if (!emptyBanner) {
+            emptyBanner = document.createElement('div');
+            emptyBanner.className = 'empty-state compact';
+            emptyBanner.textContent = '该分类下暂无待处理反馈。';
+            inboxList.appendChild(emptyBanner);
+          }
+          emptyBanner.classList.remove('hidden');
+        } else if (emptyBanner) {
+          emptyBanner.classList.add('hidden');
+        }
+      });
+    }
+  }
 })();
