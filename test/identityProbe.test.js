@@ -43,16 +43,79 @@ for (const code of ['0', 0]) {
   });
 }
 
-test('rejects unsupported sources and missing or malformed school cookies without contacting upstream', async () => {
+test('eportal reads data.userid from GetUserInfo without cookies', async () => {
+  const result = await probeSchoolIdentity({
+    source: 'eportal',
+    token: 'eportal-access-token-fixture-1234',
+    expectedStudentId: '25120281',
+    fetchImpl: async (url, request) => {
+      assert.equal(
+        url,
+        'https://eportal.shu.edu.cn/api/Identity/User/GetUserInfo?access_token=eportal-access-token-fixture-1234'
+      );
+      assert.equal(request.method, 'POST');
+      assert.equal(request.redirect, 'manual');
+      assert.equal(request.headers.cookie, undefined);
+      assert.equal(request.headers['content-length'], '0');
+      assert.equal(request.body, undefined);
+      return Response.json({
+        type: 1,
+        errorcode: 0,
+        message: 'ok',
+        data: { userid: ' 25120281 ' }
+      });
+    }
+  });
+  assert.deepEqual(result, { status: 'verified', matchesLocal: true, maskedStudentId: '25****81' });
+  assert.equal(JSON.stringify(result).includes('25120281'), false);
+});
+
+test('eportal maps expired token JSON and redirects to session_expired', async () => {
+  const expired = await fetchSchoolStudentId({
+    source: 'eportal',
+    token: 'expired-eportal-token-0000',
+    fetchImpl: async () => Response.json({
+      type: 3,
+      errorcode: 500,
+      message: '登录失效',
+      data: null
+    })
+  });
+  assert.deepEqual(expired, { status: 'session_expired' });
+
+  const redirected = await fetchSchoolStudentId({
+    source: 'eportal',
+    token: 'redirected-eportal-token-0000',
+    fetchImpl: async (url, options) => {
+      assert.equal(new URL(url).hostname, 'eportal.shu.edu.cn');
+      assert.equal(options.redirect, 'manual');
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://newsso.shu.edu.cn/oauth2/login/' }
+      });
+    }
+  });
+  assert.deepEqual(redirected, { status: 'session_expired' });
+});
+
+test('rejects unsupported sources and missing or malformed school credentials without contacting upstream', async () => {
   const fetchImpl = async () => assert.fail('must not contact school');
-  for (const [source, cookie, status] of [
-    [null, cookieHeader, 'invalid_school_source'],
-    ['unsupported', cookieHeader, 'invalid_school_source'],
-    ['jwxt', 'JSESSIONID=ok\r\n', 'invalid_cookie'],
-    ['yjs', 'SHU_OAUTH2=sso-only', 'invalid_cookie'],
-    ['yjs', 'GS_SESSIONID=fixture-a; GS_SESSIONID=fixture-b', 'invalid_cookie']
+  for (const [source, cookie, token, status] of [
+    [null, cookieHeader, undefined, 'invalid_school_source'],
+    ['unsupported', cookieHeader, undefined, 'invalid_school_source'],
+    ['jwxt', 'JSESSIONID=ok\r\n', undefined, 'invalid_cookie'],
+    ['yjs', 'SHU_OAUTH2=sso-only', undefined, 'invalid_cookie'],
+    ['yjs', 'GS_SESSIONID=fixture-a; GS_SESSIONID=fixture-b', undefined, 'invalid_cookie'],
+    ['eportal', undefined, undefined, 'invalid_token'],
+    ['eportal', undefined, 'short', 'invalid_token'],
+    ['eportal', undefined, 'has space in token', 'invalid_token'],
+    ['eportal', undefined, 'line\r\nbreak-token', 'invalid_token'],
+    ['eportal', undefined, 'a'.repeat(2049), 'invalid_token']
   ]) {
-    assert.deepEqual(await fetchSchoolStudentId({ source, cookieHeader: cookie, fetchImpl }), { status });
+    assert.deepEqual(
+      await fetchSchoolStudentId({ source, cookieHeader: cookie, token, fetchImpl }),
+      { status }
+    );
   }
 });
 
@@ -89,9 +152,19 @@ test('success requires an unambiguous school-owned identity, not other fields or
     });
     assert.equal(result.status, 'no_student_id');
   }
+  for (const body of ['<html>请登录</html>', '{"type":1,"errorcode":1,"data":{"userid":"25120281"}}',
+    '{"type":3,"errorcode":500,"message":"系统异常","data":null}',
+    '{"type":1,"errorcode":0,"data":{"userid":""}}']) {
+    const result = await fetchSchoolStudentId({
+      source: 'eportal',
+      token: 'valid-shape-token-1234',
+      fetchImpl: async () => new Response(body)
+    });
+    assert.equal(result.status, 'no_student_id');
+  }
 });
 
-test('cancels an oversized homepage without accepting an identity from it', async () => {
+test('cancels an oversized homepage or eportal response without accepting an identity from it', async () => {
   const encoder = new TextEncoder();
   let canceled = false;
   const schoolResponse = new Response(new ReadableStream({
@@ -104,4 +177,20 @@ test('cancels an oversized homepage without accepting an identity from it', asyn
   const result = await fetchSchoolStudentId({ cookieHeader, fetchImpl: async () => schoolResponse });
   assert.equal(result.status, 'school_response_too_large');
   assert.equal(canceled, true);
+
+  let eportalCanceled = false;
+  const eportalResponse = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('{"type":1,"errorcode":0,"data":{"userid":"25120281","pad":"'));
+      controller.enqueue(encoder.encode('x'.repeat(16 * 1024)));
+    },
+    cancel() { eportalCanceled = true; }
+  }));
+  const eportalResult = await fetchSchoolStudentId({
+    source: 'eportal',
+    token: 'valid-shape-token-1234',
+    fetchImpl: async () => eportalResponse
+  });
+  assert.equal(eportalResult.status, 'school_response_too_large');
+  assert.equal(eportalCanceled, true);
 });

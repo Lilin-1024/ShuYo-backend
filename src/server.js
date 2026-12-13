@@ -451,12 +451,14 @@ async function verifySchoolStudent(body, res, { deletion = false } = {}) {
   const proof = body.schoolSession;
   const identity = await fetchSchoolStudentId({
     source: hasSchoolSession ? proof?.source ?? null : 'jwxt',
-    cookieHeader: hasSchoolSession ? proof?.cookie : body.schoolCookie
+    cookieHeader: hasSchoolSession ? proof?.cookie : body.schoolCookie,
+    token: hasSchoolSession ? proof?.token : undefined
   });
   if (identity.status !== 'verified') {
     const code = {
       invalid_school_source: 400,
       invalid_cookie: 400,
+      invalid_token: 400,
       session_expired: 401,
       school_rejected: 403,
       no_student_id: 422

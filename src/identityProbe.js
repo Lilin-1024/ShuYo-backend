@@ -3,6 +3,8 @@ const JWXT_IDENTITY_URL =
 const YJS_IDENTITY_URL =
   'https://yjs.shu.edu.cn/gsapp/sys/yjsemaphome/modules/pubWork/getUserInfo.do';
 const YJS_PORTAL_URL = 'https://yjs.shu.edu.cn/gsapp/sys/yjsemaphome/portal/index.do';
+const EPORTAL_IDENTITY_URL =
+  'https://eportal.shu.edu.cn/api/Identity/User/GetUserInfo';
 const STUDENT_ID = /^[A-Za-z0-9]{6,24}$/;
 const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
@@ -10,6 +12,13 @@ const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/
 function normalizeStudentId(value) {
   const id = typeof value === 'string' ? value.trim() : '';
   return STUDENT_ID.test(id) ? id.toUpperCase() : null;
+}
+
+function validEportalToken(value) {
+  if (typeof value !== 'string') return false;
+  const token = value.trim();
+  if (token.length < 8 || token.length > 2048) return false;
+  return /^[\x21-\x7e]+$/.test(token);
 }
 
 function validCookieHeader(value) {
@@ -68,6 +77,26 @@ function parseYjsStudentId(body) {
   }
 }
 
+function parseEportalStudentId(body) {
+  try {
+    const json = JSON.parse(body);
+    if (json?.type === 3 &&
+        (json?.errorcode === 500 || json?.errorcode === '500' ||
+          json?.errorcode === 401 || json?.errorcode === '401') &&
+        typeof json?.message === 'string' &&
+        /(?:登录失效|登录过期|未登录)/.test(json.message)) {
+      return { status: 'session_expired' };
+    }
+    if (json?.type === 1 && (json?.errorcode === 0 || json?.errorcode === '0')) {
+      const studentId = normalizeStudentId(json.data?.userid);
+      return studentId ? { status: 'verified', studentId } : { status: 'no_student_id' };
+    }
+    return { status: 'no_student_id' };
+  } catch {
+    return { status: 'no_student_id' };
+  }
+}
+
 function maskedStudentId(studentId) {
   if (studentId.length <= 4) return '****';
   return `${studentId.slice(0, 2)}${'*'.repeat(studentId.length - 4)}${studentId.slice(-2)}`;
@@ -76,7 +105,7 @@ function maskedStudentId(studentId) {
 async function readSchoolIdentity(response, source) {
   const reader = response.body?.getReader();
   if (!reader) return { status: 'no_student_id' };
-  const limit = source === 'yjs' ? 64 * 1024 : 512 * 1024;
+  const limit = source === 'eportal' ? 16 * 1024 : source === 'yjs' ? 64 * 1024 : 512 * 1024;
   const decoder = new TextDecoder('utf-8');
   const chunks = [];
   let total = 0;
@@ -96,18 +125,39 @@ async function readSchoolIdentity(response, source) {
   }
   chunks.push(decoder.decode());
   const body = chunks.join('');
+  if (source === 'eportal') return parseEportalStudentId(body);
   if (source === 'yjs') return parseYjsStudentId(body);
   const studentId = parseStudentId(body);
   return studentId ? { status: 'verified', studentId } : { status: 'no_student_id' };
 }
 
-async function fetchSchoolStudentId({ source = 'jwxt', cookieHeader, fetchImpl = fetch }) {
-  if (source !== 'jwxt' && source !== 'yjs') return { status: 'invalid_school_source' };
-  const cookie = selectSchoolCookies(source, cookieHeader);
-  if (!cookie) return { status: 'invalid_cookie' };
-  const yjs = source === 'yjs';
-  try {
-    const response = await fetchImpl(yjs ? YJS_IDENTITY_URL : JWXT_IDENTITY_URL, {
+async function fetchSchoolStudentId({ source = 'jwxt', cookieHeader, token, fetchImpl = fetch }) {
+  if (source !== 'jwxt' && source !== 'yjs' && source !== 'eportal') {
+    return { status: 'invalid_school_source' };
+  }
+  let requestUrl;
+  let requestOptions;
+  if (source === 'eportal') {
+    if (!validEportalToken(token)) return { status: 'invalid_token' };
+    const normalizedToken = token.trim();
+    requestUrl = `${EPORTAL_IDENTITY_URL}?access_token=${encodeURIComponent(normalizedToken)}`;
+    requestOptions = {
+      method: 'POST',
+      redirect: 'manual',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        accept: 'application/json, text/plain, */*',
+        'content-length': '0',
+        'user-agent': MOBILE_USER_AGENT
+      }
+    };
+  } else {
+    const cookie = selectSchoolCookies(source, cookieHeader);
+    if (!cookie) return { status: 'invalid_cookie' };
+    const yjs = source === 'yjs';
+    requestUrl = yjs ? YJS_IDENTITY_URL : JWXT_IDENTITY_URL;
+    requestOptions = {
       method: yjs ? 'POST' : 'GET',
       redirect: 'manual',
       cache: 'no-store',
@@ -119,7 +169,10 @@ async function fetchSchoolStudentId({ source = 'jwxt', cookieHeader, fetchImpl =
         'user-agent': MOBILE_USER_AGENT,
         ...(yjs ? { origin: 'https://yjs.shu.edu.cn' } : {})
       }
-    });
+    };
+  }
+  try {
+    const response = await fetchImpl(requestUrl, requestOptions);
     if (response.status === 200) return await readSchoolIdentity(response, source);
     await response.body?.cancel().catch(() => {});
     if ((response.status >= 300 && response.status < 400) || response.status === 401) {
@@ -128,15 +181,15 @@ async function fetchSchoolStudentId({ source = 'jwxt', cookieHeader, fetchImpl =
     if (response.status === 403) return { status: 'school_rejected' };
     return { status: 'school_unavailable' };
   } catch {
-    // School cookies and the upstream response must never reach error logs.
+    // School credentials and the upstream response must never reach error logs.
     return { status: 'network_error' };
   }
 }
 
-async function probeSchoolIdentity({ source, cookieHeader, expectedStudentId, fetchImpl = fetch }) {
+async function probeSchoolIdentity({ source, cookieHeader, token, expectedStudentId, fetchImpl = fetch }) {
   const expected = normalizeStudentId(expectedStudentId);
   if (!expected) return { status: 'invalid_student_id' };
-  const identity = await fetchSchoolStudentId({ source, cookieHeader, fetchImpl });
+  const identity = await fetchSchoolStudentId({ source, cookieHeader, token, fetchImpl });
   if (identity.status !== 'verified') return identity;
   return {
     status: 'verified',
