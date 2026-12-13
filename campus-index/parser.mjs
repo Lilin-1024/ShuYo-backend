@@ -62,7 +62,7 @@ export function parseList(html, column) {
     let title = layout.title ? field(layout.title) : text(anchor);
     let raw = '';
     if (layout.splitDate) raw = layout.splitDate.map(field).join('-');
-    else if (layout.date === 'row') raw = text(row).slice(title.length);
+    else if (layout.date === 'row') raw = text(row).replace(title, '').trim();
     else if (layout.date) raw = field(layout.date);
     if (raw && title.endsWith(raw) && title !== raw) title = title.slice(0, -raw.length).trim();
     if (!title) continue;

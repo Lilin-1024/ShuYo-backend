@@ -51,6 +51,14 @@ test('all 40 sources / 46 allowed columns extract dates, original links, and col
   }
 });
 
+test('publication dates can precede the link and must not come from its title', () => {
+  const html = '<div class="only-list"><ul><li><span>2026-12-01</span>' +
+    '<a href="/info/2.htm">2027-01-02 考试安排</a></li></ul></div>';
+  const [item] = parseList(html, columns.find(c => c.id === 'bksy'));
+  assert.equal(item.dateText, '2026-12-01');
+  assert.equal(item.title, '2027-01-02 考试安排');
+});
+
 test('stable deduplication, cutoff and ordering, including undated items', () => {
   const item = (url, dateText = '') => ({ url, dateText });
   const rows = [item('u'), item('old', '2023-01-01'), item('a', date), item('b', date), item('a'), item('v')];
