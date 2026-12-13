@@ -40,3 +40,24 @@ services:
       - ./site:/srv/site:ro
       - ./runtime/caddy-data:/data
       - ./runtime/caddy-config:/config
+
+  # Opt-in, independent from API deploys. Create both directories with uid 10001
+  # before starting. Touch runtime/campus-index/PAUSED to keep serving the last snapshot.
+  campus-index:
+    profiles: [campus]
+    build: ./campus-index
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    cpus: 0.25
+    pids_limit: 32
+    volumes:
+      - ./runtime/campus-index:/state
+      - ./site/announcements/v1:/public
+    logging:
+      options:
+        max-size: '2m'
+        max-file: '2'

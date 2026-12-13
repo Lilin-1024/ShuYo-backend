@@ -1,0 +1,27 @@
+Campus announcement index (independent of /api/v1/announcements)
+
+Local: npm ci --ignore-scripts && npm test in this directory. No live HTTP tests.
+
+From the repository root on the deployment host, first boot:
+  install -d -m 700 -o 10001 -g 10001 runtime/campus-index
+  install -d -m 755 -o 10001 -g 10001 site/announcements/v1
+  touch runtime/campus-index/PAUSED
+  docker compose up -d --no-deps --build campus-index
+  docker compose logs --tail=20 campus-index
+Check the static manifest via the website, then remove the PAUSED marker.
+To suspend, recreate PAUSED or stop just campus-index. Leave the scheduler
+ledger and published snapshots in place. Do not run a second copy elsewhere.
+The existing web container already serves site/ read-only; no API restart.
+
+Each six-minute slot permits ONE request to an allowlisted list or robots.txt.
+Robots policy, failures, 304s and cold starts all cost slots. 2h/6h are minimum
+refresh intervals, not deadlines. No following redirects, pages or articles.
+An initial empty or partial manifest is normal; 40 hosts + 46 lists take at
+least 8.5 hours from an empty state. Inspect per-host failures in container logs.
+
+GET /announcements/v1/manifest.json -> {"schema":1,"sources":{"shu":"<sha256>"}}
+GET /announcements/v1/shu.json?v=<sha256> -> {"sourceId":"shu","items":[...]}
+Hash the exact decompressed UTF-8 response bytes. If a shard is missing, stale
+or mismatched during publication, keep the previous snapshot until next sync.
+Fields: title, url, dateText (YYYY-MM-DD or empty), optional summary and column.
+Version keys change only with content. No identifiers, account or login needed.

@@ -1,0 +1,10 @@
+{
+  "name": "shuyo-campus-index",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test checks.mjs" },
+  "dependencies": {
+    "node-html-parser": "9.0.21",
+    "robots-parser": "3.1.2"
+  }
+}
