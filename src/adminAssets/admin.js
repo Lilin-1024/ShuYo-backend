@@ -1,18 +1,67 @@
 (() => {
-  // 1. Mobile sidebar toggle
+  // 1. Mobile sidebar toggle & drawer UX
   const sidebar = document.getElementById('admin-sidebar');
   const backdrop = document.getElementById('sidebar-backdrop');
   const menuBtn = document.getElementById('mobile-menu-toggle');
   if (sidebar && backdrop && menuBtn) {
-    const close = () => {
-      sidebar.classList.remove('open');
-      backdrop.classList.remove('open');
+    menuBtn.setAttribute('aria-controls', 'admin-sidebar');
+    menuBtn.setAttribute('aria-expanded', 'false');
+
+    const sidebarBrand = sidebar.querySelector('.sidebar-brand');
+    let closeBtn = null;
+    if (sidebarBrand && !sidebarBrand.querySelector('.sidebar-close-btn')) {
+      closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'sidebar-close-btn';
+      closeBtn.setAttribute('aria-label', '关闭导航菜单');
+      closeBtn.textContent = '×';
+      sidebarBrand.appendChild(closeBtn);
+    }
+
+    let pendingBadgeTotal = 0;
+    for (const badge of sidebar.querySelectorAll('.nav-badge')) {
+      const count = Number.parseInt(badge.textContent || '0', 10);
+      if (Number.isFinite(count) && count > 0) pendingBadgeTotal += count;
+    }
+    if (pendingBadgeTotal > 0 && !menuBtn.querySelector('.mobile-menu-badge')) {
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'mobile-menu-badge';
+      badgeEl.textContent = pendingBadgeTotal > 99 ? '99+' : String(pendingBadgeTotal);
+      badgeEl.setAttribute('aria-label', `${pendingBadgeTotal} 条待处理`);
+      menuBtn.appendChild(badgeEl);
+    }
+
+    const setOpen = (open) => {
+      sidebar.classList.toggle('open', open);
+      backdrop.classList.toggle('open', open);
+      document.documentElement.classList.toggle('sidebar-open', open);
+      document.body.classList.toggle('sidebar-open', open);
+      menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     };
+    const close = () => setOpen(false);
+
     menuBtn.addEventListener('click', () => {
-      sidebar.classList.toggle('open');
-      backdrop.classList.toggle('open');
+      setOpen(!sidebar.classList.contains('open'));
     });
     backdrop.addEventListener('click', close);
+    if (closeBtn) closeBtn.addEventListener('click', close);
+    sidebar.addEventListener('click', (event) => {
+      if (event.target?.closest?.('a.nav-link')) close();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && sidebar.classList.contains('open')) close();
+    });
+    const desktopMq = window.matchMedia?.('(min-width: 961px)');
+    if (desktopMq) {
+      const onMediaChange = (event) => {
+        if (event.matches) close();
+      };
+      if (typeof desktopMq.addEventListener === 'function') {
+        desktopMq.addEventListener('change', onMediaChange);
+      } else if (typeof desktopMq.addListener === 'function') {
+        desktopMq.addListener(onMediaChange);
+      }
+    }
   }
 
   // 2. Dismissible toast notice
@@ -291,6 +340,19 @@
         for (const pane of panes) {
           pane.classList.toggle('hidden', pane.dataset.versionPane !== key);
         }
+      });
+    }
+  }
+
+  // 10. Touch-friendly tap-to-inspect for 14-day DAU chart bars
+  const dauChart = document.querySelector('.dau-chart');
+  if (dauChart) {
+    const cols = dauChart.querySelectorAll('.dau-col');
+    for (const col of cols) {
+      col.addEventListener('click', () => {
+        const wasActive = col.classList.contains('is-active');
+        for (const other of cols) other.classList.remove('is-active');
+        if (!wasActive) col.classList.add('is-active');
       });
     }
   }
