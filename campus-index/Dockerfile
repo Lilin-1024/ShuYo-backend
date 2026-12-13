@@ -1,5 +1,6 @@
-FROM node:24-bookworm-slim
-WORKDIR /app
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE}
+WORKDIR /opt/campus-index
 COPY package.json package-lock.json ./
 RUN command -v flock && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY columns.json parser.mjs collector.mjs run.mjs ./

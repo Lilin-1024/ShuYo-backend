@@ -11,6 +11,10 @@ From the repository root on the deployment host, first boot:
 Check the static manifest via the website, then remove the PAUSED marker.
 To suspend, recreate PAUSED or stop just campus-index. Leave the scheduler
 ledger and published snapshots in place. Do not run a second copy elsewhere.
+If Docker Hub is unavailable, use a locally verified Node 24 bookworm-slim
+image (e.g. an existing pinned API build, without any API data or env mounts):
+  docker compose build --build-arg NODE_IMAGE=shuyo-api:<revision> campus-index
+  docker compose up -d --no-deps --no-build campus-index
 The existing web container already serves site/ read-only; no API restart.
 
 Each six-minute slot permits ONE request to an allowlisted list or robots.txt.
