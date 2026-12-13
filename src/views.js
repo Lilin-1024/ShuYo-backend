@@ -538,6 +538,83 @@ function renderActiveNoticeRailItem(item) {
   </a>`;
 }
 
+function renderVersionDistributionCard(versionDistribution = null) {
+  if (!versionDistribution) return '';
+  const windows = [
+    ['7d', '近 7 日', '活跃账户', versionDistribution.active7d],
+    ['1d', '今日', '活跃账户', versionDistribution.active1d],
+    ['all', '累计', '已核验账户', versionDistribution.all],
+  ];
+
+  const tabsHtml = windows.map(([key, label], index) => `
+    <button type="button" class="mini-tab${index === 0 ? ' active' : ''}" data-version-tab="${key}">${label}</button>
+  `).join('');
+
+  const panesHtml = windows.map(([key, , unitLabel, bucket], index) => {
+    const total = Number(bucket?.total ?? 0);
+    const versions = Array.isArray(bucket?.versions) ? bucket.versions : [];
+    const platforms = bucket?.platforms ?? {};
+    const knownTotal = Number(platforms.knownTotal ?? 0);
+    const androidCount = Number(platforms.android ?? 0);
+    const iosCount = Number(platforms.ios ?? 0);
+    const unknownPlat = Number(platforms.unknown ?? 0);
+    const androidPct = Number(platforms.androidPercent ?? 0);
+    const iosPct = Number(platforms.iosPercent ?? 0);
+    const knownCount = Number(bucket?.knownCount ?? 0);
+    const adoptedPct = total > 0 ? Math.round((knownCount / total) * 100) : 0;
+
+    let bodyHtml;
+    if (total === 0 || versions.length === 0) {
+      bodyHtml = '<div class="empty-state compact">该时间窗口内暂无活跃账户数据。</div>';
+    } else {
+      const barsHtml = versions.map((item) => {
+        const displayLabel = item.isLegacy ? item.label : `v${item.label}`;
+        const width = item.count > 0 ? Math.max(item.percent, 3) : 0;
+        return `<div class="ver-row">
+          <div class="ver-row-head">
+            <span class="ver-label${item.isLegacy ? ' is-legacy' : ''}">${escapeHtml(displayLabel)}</span>
+            <span class="ver-val">${item.count} 人 · ${item.percent}%</span>
+          </div>
+          <div class="ver-bar-track">
+            <div class="ver-bar-fill${item.isLegacy ? ' is-legacy' : ''}" style="width: ${width}%;"></div>
+          </div>
+        </div>`;
+      }).join('');
+
+      const platformHtml = knownTotal > 0
+        ? `<div class="platform-dist">
+            <div class="platform-dist-head">
+              <span class="small">已上报平台分布</span>
+              <span class="small">Android ${androidCount} (${androidPct}%) · iOS ${iosCount} (${iosPct}%)</span>
+            </div>
+            <div class="platform-split-bar" role="img" aria-label="Android ${androidPct}%，iOS ${iosPct}%">
+              ${androidCount > 0 ? `<div class="platform-seg android" style="width: ${androidPct}%;"></div>` : ''}
+              ${iosCount > 0 ? `<div class="platform-seg ios" style="width: ${iosPct}%;"></div>` : ''}
+            </div>
+            ${unknownPlat > 0 ? `<div class="small" style="margin-top: 4px;">另有 ${unknownPlat} 位旧版（&lt; 1.1.0）未上报平台</div>` : ''}
+          </div>`
+        : '<div class="platform-dist small">平台分布将在 1.1.0+ 客户端上报后自动展示。</div>';
+
+      bodyHtml = `<div class="ver-meta-row small">
+        <span>共 ${total} 位${unitLabel}</span>
+        ${knownCount > 0 ? `<span class="delta-pill up">1.1.0+ 占 ${adoptedPct}%</span>` : '<span>均来自 &lt; 1.1.0</span>'}
+      </div>
+      <div class="ver-list">${barsHtml}</div>
+      ${platformHtml}`;
+    }
+
+    return `<div class="ver-pane${index === 0 ? '' : ' hidden'}" data-version-pane="${key}">${bodyHtml}</div>`;
+  }).join('');
+
+  return `<section class="card rail-card" data-version-card>
+    <div class="section-heading" style="align-items: center;">
+      <h2>版本分布</h2>
+      <div class="mini-tabs" role="tablist" aria-label="版本分布统计窗口">${tabsHtml}</div>
+    </div>
+    ${panesHtml}
+  </section>`;
+}
+
 function renderDashboard({
   state,
   pendingInbox = [],
@@ -550,6 +627,7 @@ function renderDashboard({
   rateSummary = null,
   presence = {},
   presenceTrend = {},
+  versionDistribution = null,
   webVpnStatus = {},
   recentAudit = [],
   message = '',
@@ -789,6 +867,8 @@ function renderDashboard({
       </section>
 
       <aside class="workbench-rail">
+        ${renderVersionDistributionCard(versionDistribution)}
+
         <section class="card rail-card">
           <div class="section-heading">
             <div>

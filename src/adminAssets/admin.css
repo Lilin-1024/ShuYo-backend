@@ -965,6 +965,128 @@ a.kpi-card.kpi-link:hover .kpi-arrow {
   border-bottom: 0;
 }
 
+/* Version & Platform Distribution Card */
+.mini-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+button.mini-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+button.mini-tab:hover {
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--text);
+}
+
+button.mini-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.ver-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ver-list {
+  display: grid;
+  gap: 10px;
+}
+
+.ver-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.ver-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.ver-label.is-legacy {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.ver-val {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ver-bar-track {
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.ver-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.ver-bar-fill.is-legacy {
+  background: var(--border-strong);
+}
+
+.platform-dist {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.platform-dist-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.platform-split-bar {
+  display: flex;
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  gap: 2px;
+}
+
+.platform-seg.android {
+  background: #10b981;
+}
+
+.platform-seg.ios {
+  background: #6366f1;
+}
+
 .empty-state {
   padding: 20px 16px;
   text-align: center;

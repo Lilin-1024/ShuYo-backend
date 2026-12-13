@@ -806,7 +806,11 @@ app.post('/api/v1/presence/heartbeat', presenceRateLimit, (req, res) => {
 });
 
 app.post('/api/v1/student/presence/heartbeat', requireStudentSession, studentPresenceRateLimit, (req, res) => {
-  engagementStore.recordPresence(req.studentSession.account_id);
+  engagementStore.recordPresence(req.studentSession.account_id, new Date(), {
+    appVersion: req.body?.appVersion ?? req.get('x-app-version'),
+    appBuild: req.body?.appBuild ?? req.get('x-app-build'),
+    platform: req.body?.platform ?? req.get('x-app-platform'),
+  });
   res.status(204).end();
 });
 
@@ -1320,6 +1324,7 @@ app.get('/admin', requireAdmin, async (req, res, next) => {
 
     const presence = engagementStore.presenceStats();
     const presenceTrend = engagementStore.presenceTrend(14);
+    const versionDistribution = engagementStore.versionDistribution();
     const rateSummary = isSuper ? reviewStore.dashboardSummary() : null;
     const recentAudit = isSuper ? adminStore.listAudit().slice(0, 5) : [];
 
@@ -1340,6 +1345,7 @@ app.get('/admin', requireAdmin, async (req, res, next) => {
         rateSummary,
         presence,
         presenceTrend,
+        versionDistribution,
         webVpnStatus: publicWebVpnStatus(),
         recentAudit,
         message: trimText(req.query.message ?? ''),

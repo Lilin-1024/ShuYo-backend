@@ -277,4 +277,21 @@
       });
     }
   }
+
+  // 9. Version distribution window switcher (7d / 1d / all)
+  for (const card of document.querySelectorAll('[data-version-card]')) {
+    const tabs = card.querySelectorAll('[data-version-tab]');
+    const panes = card.querySelectorAll('[data-version-pane]');
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        const key = tab.dataset.versionTab;
+        for (const other of tabs) {
+          other.classList.toggle('active', other === tab);
+        }
+        for (const pane of panes) {
+          pane.classList.toggle('hidden', pane.dataset.versionPane !== key);
+        }
+      });
+    }
+  }
 })();

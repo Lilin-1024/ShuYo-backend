@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 const directory = mkdtempSync(path.join(os.tmpdir(), 'shuyo-dashboard-'));
@@ -61,6 +62,92 @@ test('EngagementStore presenceTrend computes 14-day series, delta and new accoun
   store.close();
 });
 
+test('EngagementStore migrates v1 database to v2 and tracks version/platform distribution cleanly', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'shuyo-eng-migrate-'));
+  const dbFile = path.join(dir, 'engagement.sqlite');
+  try {
+    // Seed a real v1 engagement.sqlite schema with one existing presence account
+    const seedDb = new DatabaseSync(dbFile);
+    seedDb.exec(`
+      CREATE TABLE feedback (
+        id TEXT PRIMARY KEY, account_id TEXT NOT NULL, title TEXT NOT NULL,
+        content TEXT NOT NULL, contact TEXT NOT NULL, app_version TEXT NOT NULL,
+        platform TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','replied','closed')),
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE feedback_replies (
+        id TEXT PRIMARY KEY, feedback_id TEXT NOT NULL REFERENCES feedback(id) ON DELETE CASCADE,
+        author TEXT NOT NULL, author_id TEXT NOT NULL, message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE feedback_blocks (
+        account_id TEXT PRIMARY KEY, blocked_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE presence_accounts (
+        account_key TEXT PRIMARY KEY, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE presence_days (
+        day TEXT NOT NULL, account_key TEXT NOT NULL REFERENCES presence_accounts(account_key) ON DELETE CASCADE,
+        PRIMARY KEY(day, account_key)
+      ) STRICT;
+      PRAGMA user_version = 1;
+    `);
+    seedDb.prepare(
+      'INSERT INTO presence_accounts(account_key, first_seen_at, last_seen_at) VALUES (?, ?, ?)'
+    ).run('preexisting-key', '2026-12-01T00:00:00.000Z', '2026-12-10T00:00:00.000Z');
+    seedDb.prepare(
+      'INSERT INTO presence_days(day, account_key) VALUES (?, ?)'
+    ).run('2026-12-10', 'preexisting-key');
+    seedDb.close();
+
+    const store = new EngagementStore({ filename: dbFile, hmacSecret: 'migrate-secret' });
+    const now = new Date('2026-12-13T04:00:00Z');
+    // Legacy user without version
+    store.recordPresence('legacy-user', now);
+    // New 1.1.0 Android user
+    store.recordPresence('android-user', now, { appVersion: '1.1.0', appBuild: 28, platform: 'android' });
+    // Newer 1.2.0 iOS user, later sending an empty heartbeat from an old secondary device shouldn't erase 1.2.0
+    store.recordPresence('ios-user', now, { appVersion: '1.2.0', appBuild: 30, platform: 'ios' });
+    store.recordPresence('ios-user', now);
+    // Dirty values are safely ignored and fall back to legacy bucket
+    store.recordPresence('dirty-user', now, { appVersion: '<script>1.0</script>', appBuild: -5, platform: 'windows' });
+
+    const dist = store.versionDistribution(now);
+    // 7d window includes preexisting-key (2026-12-10) + 4 today users = 5
+    assert.equal(dist.active7d.total, 5);
+    assert.deepEqual(
+      dist.active7d.versions.map((v) => [v.label, v.count, v.isLegacy]),
+      [
+        ['1.2.0', 1, false],
+        ['1.1.0', 1, false],
+        ['< 1.1.0', 3, true],
+      ]
+    );
+    assert.equal(dist.active7d.platforms.android, 1);
+    assert.equal(dist.active7d.platforms.ios, 1);
+    assert.equal(dist.active7d.platforms.unknown, 3);
+    // 1d window has only the 4 today users
+    assert.equal(dist.active1d.total, 4);
+    assert.equal(dist.all.total, 5);
+
+    // Once legacy-user upgrades to 1.1.0, they migrate cleanly out of < 1.1.0 without duplicating count
+    store.recordPresence('legacy-user', now, { appVersion: '1.1.0', appBuild: 28, platform: 'android' });
+    const afterUpgrade = store.versionDistribution(now);
+    assert.equal(afterUpgrade.active1d.total, 4);
+    assert.deepEqual(
+      afterUpgrade.active1d.versions.map((v) => [v.label, v.count]),
+      [
+        ['1.2.0', 1],
+        ['1.1.0', 2],
+        ['< 1.1.0', 1],
+      ]
+    );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('dashboard displays 1/3/7/all user metrics and merges app + course-review pending feedback for superadmin only', async () => {
   const ownerId = adminStore.bootstrap('owner', 'a long private password');
   adminStore.createAdmin(ownerId, 'editor', 'another long password', 'content');
@@ -76,7 +163,11 @@ test('dashboard displays 1/3/7/all user metrics and merges app + course-review p
 
   const s1 = studentIdentityStore.createSession({ studentId: '23111111' });
   const s2 = studentIdentityStore.createSession({ studentId: '23222222' });
-  engagementStore.recordPresence(s1.accountId);
+  engagementStore.recordPresence(s1.accountId, new Date(), {
+    appVersion: '1.1.0',
+    appBuild: 28,
+    platform: 'android',
+  });
   engagementStore.recordPresence(s2.accountId);
 
   const appOpen = engagementStore.createFeedback(s1.accountId, {
@@ -138,6 +229,24 @@ test('dashboard displays 1/3/7/all user metrics and merges app + course-review p
     assert.match(ownerHtml, /近 7 日活跃/);
     assert.match(ownerHtml, /累计已核验用户/);
     assert.match(ownerHtml, /近 14 日活跃趋势/);
+    assert.match(ownerHtml, /版本分布/);
+    assert.match(ownerHtml, /v1\.1\.0/);
+    assert.match(ownerHtml, /&lt; 1\.1\.0/);
+    assert.match(ownerHtml, /Android 1 \(100%\)/);
+
+    // Heartbeat endpoint accepts both empty body (legacy) and JSON version payload
+    const hbRes = await fetch(base + '/api/v1/student/presence/heartbeat', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${s2.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ appVersion: '1.1.0', appBuild: 28, platform: 'ios' }),
+    });
+    assert.equal(hbRes.status, 204);
+    const updatedDist = engagementStore.versionDistribution();
+    assert.equal(updatedDist.active1d.platforms.ios, 1);
+    assert.equal(updatedDist.active1d.legacyCount, 0);
     assert.match(ownerHtml, /应用反馈 1 · 课评反馈 1/);
     assert.match(ownerHtml, new RegExp(`/admin/feedback/${appOpen.id}`));
     assert.match(ownerHtml, new RegExp(`/admin/rate/feedback/${rateOpen.id}`));
